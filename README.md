@@ -1,5 +1,10 @@
 # bloodcalc
 
+> **Unmaintained.** bloodcalc is an AI-written rewrite of
+> [rustcalc3](https://github.com/George-lewis/rustcalc3), made quickly to try out the Blood
+> language. It has not been reviewed, it is not maintained, and bugs in it will not be fixed.
+> Use rustcalc3 instead.
+
 An exact calculator for the terminal, written in [Blood](https://github.com/anomalyco/blood).
 It is a port of rustcalc3 and follows the same specification (in `spec/`).
 
