@@ -1,0 +1,144 @@
+// The interactive loop, with scripted input.
+namespace bloodcalc
+
+priv struct ReplRun {
+    out: str
+    err: str
+    editor: Editor
+}
+
+priv fn lines(texts: [str]) -> Vec<ReadResult> {
+    let v: Vec<ReadResult> = []
+    for t in texts { v.push(.RLine(t.clone())) }
+    v
+}
+
+priv fn simple_prompts() -> Prompts {
+    Prompts { main: default_template("> "), continuation: default_template("... ") }
+}
+
+priv fn repl_with(input: Vec<ReadResult>, prompts: Prompts) -> ReplRun needs { std.sys.Host } {
+    let session = session_new(Config.defaults(), 0)
+    let editor = scripted_editor(input)
+    let r = runner_new(.RScript(true), Painter.plain())
+    r.capture = true
+    repl_run(mut session, mut editor, prompts, mut r, time.TimeZone.utc())
+    ReplRun { out: r.out_text.clone(), err: r.err_text.clone(), editor }
+}
+
+priv fn repl(input: Vec<ReadResult>) -> ReplRun needs { std.sys.Host } { repl_with(input, simple_prompts()) }
+
+priv fn count_of(hay: str, needle: str) -> u64 { hay.split(needle).len() - 1 }
+
+test "repl clears the screen" {
+    let run = provide { std.sys.Host } { repl(lines(["$$a = 2", ":clear", "$$a"])) }
+    assert run.editor.clears == 1
+    assert run.err == ""
+    assert run.out == "[ $$a = 2 ] => 2\n[ $$a ] => 2\n"
+}
+
+test "repl copies the last output" {
+    let run = provide { std.sys.Host } { repl(lines([":copy", "$$a = 1", "$$b = 2/3", "", ":copy", ":copy", "$$", ":copy", "1/0", ":copy"])) }
+    assert run.err.starts_with("error: nothing to copy yet")
+    let value = "[ $$b = 2 ÷ 3 ] => ≈ 0.6666666667"
+    let once = "${osc52(value)}[ :copy ] => Copied 1 line\n"
+    // The empty line and `:copy` itself leave the output to copy as it was.
+    assert count_of(run.out, once) == 2
+    let vars = "[ $$a => 1 ]\n[ $$ans => ≈ 0.6666666667 ]\n[ $$b => ≈ 0.6666666667 ]"
+    assert run.out.contains("${osc52(vars)}[ :copy ] => Copied 3 lines\n")
+    // An error is output too.
+    assert run.out.contains(osc52("error: division by zero\n  1/0\n  ^^^"))
+}
+
+test "repl statements, errors and notes" {
+    let run = provide { std.sys.Host } { repl(lines(["2 + 3", "", "1/0", "sqrt 2 + sqrt 3 == sqrt(5 + 2 sqrt 6)"])) }
+    assert run.out == "[ 2 + 3 ] => 5\n[ √(2) + √(3) == √(5 + 2√(6)) ] => ≈ 1\n"
+    assert run.err == "error: division by zero\n  1/0\n  ^^^\n  note: decided by comparing 100 digits\n"
+    // Empty statements are not added to history; failed ones are.
+    assert std.text.join(run.editor.history, "|") == "2 + 3|1/0|sqrt 2 + sqrt 3 == sqrt(5 + 2 sqrt 6)"
+}
+
+test "repl blocks use the continuation prompt" {
+    let run = provide { std.sys.Host } { repl(lines(["{ $$a = 2", "$$a^2", "}", "1"])) }
+    assert run.out == "[ { $$a = 2; $$a² } ] => 4\n[ 1 ] => 1\n"
+    assert std.text.join(run.editor.prompts_seen, "|") == "> |... |... |> |> "
+    // A block is one history entry, with its lines.
+    assert std.text.join(run.editor.history, "|") == "{ $$a = 2\n$$a^2\n}|1"
+}
+
+test "repl ctrl-c and ctrl-d" {
+    // Ctrl-C discards the line; in a block, the whole statement. Ctrl-D in a block discards it
+    // without exiting; on an empty line it exits.
+    let input: Vec<ReadResult> = [.RInterrupted, .RLine("{ 1"), .RInterrupted, .RLine("{ 2"), .REof, .RLine("3"), .REof, .RLine("4")]
+    let run = provide { std.sys.Host } { repl(input) }
+    assert run.out == "[ 3 ] => 3\n"
+    assert std.text.join(run.editor.prompts_seen, "|") == "> |> |... |> |... |> |> "
+}
+
+test "repl prompt templates" {
+    let prompts = Prompts { main: parse_template("[{n}] {status}{ans} {precision}> ")?, continuation: parse_template("{depth}... ")? }
+    let run = provide { std.sys.Host } { repl_with(lines(["2/3", "", "1/0", ":set precision 4", "{ $$a = 1", "$$a }"]), prompts) }
+    assert std.text.join(run.editor.prompts_seen, "|") == "[1] 10> |[2] 0.666667 10> |[2] 0.666667 10> |[3] ✗ 0.666667 10> |[4] 0.6667 4> |1... |[5] 1 4> "
+}
+
+test "repl typed line colours" {
+    let theme = Theme.default_theme()
+    let line = "sqrt($$r) + (2π"
+    let painted = paint_input(theme, line, matching_bracket(line, char_len(line)))
+    assert plain_text(painted) == line
+    assert painted.starts_with(theme.paint(.PFunction, "sqrt"))
+    assert painted.contains(theme.paint(.PConstant, "π"))
+    // The cursor is after `)`: it and its `(` are marked; the open `(` is not.
+    let marked = paint_input(theme, line, matching_bracket(line, 8))
+    assert marked.contains("${theme.paint(.PFunction, "sqrt")}${theme.paint(.PBracketMatch, "(")}")
+    assert marked.contains(theme.paint(.PBracketMatch, ")"))
+    assert marked.contains("${theme.paint(.PParen, "(")}${theme.paint(.PNumber, "2")}")
+}
+
+test "repl load" {
+    let dir = provide { std.sys.Host } { std.sys.Env.var("TMPDIR") ?? "/tmp" }
+    let file = "$dir/bloodcalc-repl-load-test.calc"
+    provide { std.sys.Host } { std.sys.write_text(file, "$$a = 2\n$$a / 0\n")? }
+    let prompts = Prompts { main: parse_template("{status}> ")?, continuation: parse_template("... ")? }
+    let run = provide { std.sys.Host } { repl_with(lines([":load $file", "$$a"]), prompts) }
+    assert run.out == "[ $$a = 2 ] => 2\n[ $$a ] => 2\n"
+    assert run.err.starts_with("$file:2: error: division by zero\n")
+    assert run.err.ends_with("loaded $file: 2 statements, 1 failed\n")
+    assert std.text.join(run.editor.prompts_seen, "|") == "> |✗ > |> "
+}
+
+test "repl shows commands before their output" {
+    let run = provide { std.sys.Host } { repl(lines([":set precision 22 // more", ":set", ":quit"])) }
+    assert run.out.starts_with("[ :set precision 22 ] => precision = 22\n[ :set ]\n  precision = 22\n  display = decimal\n")
+}
+
+test "repl quit exits" {
+    let run = provide { std.sys.Host } { repl(lines([":quit", "1"])) }
+    assert run.out == ""
+}
+
+test "history files" {
+    assert std.text.join(parse_history("#V2\na\\nb\nc\\\\d\n\n"), "|") == "a\nb|c\\d"
+    assert std.text.join(parse_history("x\ny\n"), "|") == "x|y"
+    assert escape_entry("{ 1\n2 }\\") == "{ 1\\n2 }\\\\"
+    let e = scripted_editor([])
+    let w: Vec<str> = []
+    provide { std.sys.Host } {
+        e.remember("1", mut w)
+        e.remember("1", mut w)
+        e.remember("", mut w)
+        e.remember("2", mut w)
+    }
+    assert std.text.join(e.history, "|") == "1|2"
+}
+
+test "clipboard text" {
+    assert base64("") == ""
+    assert base64("f") == "Zg=="
+    assert base64("fo") == "Zm8="
+    assert base64("foo") == "Zm9v"
+    assert base64("π") == "z4A="
+    assert plain_text("\u{1b}[1;31mred\u{1b}[0m \u{1b}]52;c;eA==\u{7}x") == "red x"
+    assert kept_text("  \n") is .None
+    assert kept_text("a\n\n") == .Some("a")
+}

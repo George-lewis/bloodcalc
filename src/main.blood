@@ -180,62 +180,14 @@ priv fn one_shot(mut session: Session, statement: str, echo: bool, painter: Pain
     1
 }
 
-/// The REPL (spec §5.3), without a line editor: reads lines from stdin.
+/// The REPL (spec §5.3), with the line editor.
 priv fn interactive(mut session: Session, file: ConfigFile, painter: Painter) -> u8 needs { std.sys.Host } {
+    // Prompts are only shown here, so problems with them are only reported here.
+    let warnings: Vec<str> = []
+    let (main, continuation) = prompt_templates(file.prompt, file.continuation_prompt, mut warnings)
+    let editor = editor_new(history_path(), painter.theme, painter.out, mut warnings)
+    for w in warnings { err_line("warning: $w") }
     let r = runner_new(.RScript(true), painter)
-    let pending = ""
-    let buffer = std.bytes.Bytes.new()
-    let input = ""
-    loop {
-        let prompt = if pending.is_empty() { "[${session.next_statement}] ❯ " } else { "... ❯ " }
-        let _ = try std.sys.Stdio.write_out(prompt)
-        // Read until a newline or the end of input.
-        let line_opt: Option<str> = .None
-        loop {
-            if (try std.text.split_once(input, "\n")) is .Ok(pair) {
-                line_opt = .Some(pair.before.clone())
-                input = pair.after.clone()
-                break
-            }
-            buffer.clear()
-            let n = std.sys.Stdio.read_in(mut buffer) ?? 0
-            if n == 0 { break }
-            input.push(buffer.to_str() ?? "")
-        }
-        let .Some(line) = line_opt else {
-            out_line("")
-            return 0
-        }
-        if pending.is_empty() { pending = line } else { pending.push("\n$line") }
-        if is_incomplete(pending) { continue }
-        let statement = pending.clone()
-        pending = ""
-        let result = try session.execute(statement)
-        match result {
-            .Ok(o) => {
-                let pc = try program_command(o)
-                match pc {
-                    .Ok(.None) => {
-                        let text = match o {
-                            .OEmpty | .OCommand { .. } => ""
-                            .OMessage(t) => painter.command(statement, t)
-                            _ => painter.outcome(o)
-                        }
-                        if !text.is_empty() { out_line(text) }
-                        if format_note(o) is .Some(note) { err_line(note) }
-                    }
-                    .Ok(.Some(p)) => {
-                        let done = try r.program(mut session, p, statement, .None)
-                        match done {
-                            .Ok(.DQuit) => return 0
-                            .Ok(.DRan(_)) => {}
-                            .Err(d) => err_line(painter.diagnostic(d, statement, ""))
-                        }
-                    }
-                    .Err(d) => err_line(painter.diagnostic(d, statement, ""))
-                }
-            }
-            .Err(d) => err_line(painter.diagnostic(d, statement, ""))
-        }
-    }
+    repl_run(mut session, mut editor, Prompts { main, continuation }, mut r, local_zone())
+    0
 }

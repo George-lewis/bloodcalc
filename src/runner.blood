@@ -90,9 +90,35 @@ pub struct Runner {
     pub painter: Painter
     /// The files that are running, outermost first, as canonical paths.
     loading: Vec<str>
+    /// Keep a copy of what is printed in `kept`, for `:copy`.
+    pub keep: bool
+    pub kept: str
+    /// Collect the output in `out_text` and `err_text` instead of printing it (for tests).
+    pub capture: bool
+    pub out_text: str
+    pub err_text: str
 }
 
-pub fn runner_new(mode: RunMode, painter: Painter) -> Runner { Runner { mode, painter: painter.clone(), loading: [] } }
+pub fn runner_new(mode: RunMode, painter: Painter) -> Runner {
+    Runner { mode, painter: painter.clone(), loading: [], keep: false, kept: "", capture: false, out_text: "", err_text: "" }
+}
+
+/// Prints a line on stdout.
+pub fn Runner.out(mut r: Runner, text: str) needs { std.sys.Stdio } {
+    if r.keep { r.kept.push("$text\n") }
+    if r.capture { r.out_text.push("$text\n") } else { out_line(text) }
+}
+
+/// Prints a line on stderr.
+pub fn Runner.err(mut r: Runner, text: str) needs { std.sys.Stdio } {
+    if r.keep { r.kept.push("$text\n") }
+    if r.capture { r.err_text.push("$text\n") } else { err_line(text) }
+}
+
+/// Writes `text` on stdout as it is, without keeping it.
+pub fn Runner.raw(mut r: Runner, text: str) needs { std.sys.Stdio } {
+    if r.capture { r.out_text.push(text) } else { let _ = try std.sys.Stdio.write_out(text) }
+}
 
 pub fn out_line(text: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out("$text\n")
@@ -201,7 +227,7 @@ pub fn Runner.program(mut r: Runner, mut s: Session, p: Program, statement: str,
         // that output to a file or a pipe stays clean; the RC file prints nothing.
         .PClear => {
             if r.mode != .RRc && std.sys.Stdio.is_tty(1) {
-                let _ = try std.sys.Stdio.write_out(CLEAR_SCREEN)
+                r.raw(CLEAR_SCREEN)
             }
             .DRan(Ran.none())
         }
@@ -215,17 +241,17 @@ pub const CLEAR_SCREEN: str = "\u{1b}[H\u{1b}[J"
 
 /// Prints `text` as the output of the command `statement` (spec §5.6). The RC file prints
 /// nothing.
-priv fn Runner.message(r: Runner, statement: str, text: str) needs { std.sys.Stdio } {
+priv fn Runner.message(mut r: Runner, statement: str, text: str) needs { std.sys.Stdio } {
     if r.mode is .RScript(echo) {
-        out_line(if echo { r.painter.command(statement, text) } else { text.clone() })
+        r.out(if echo { r.painter.command(statement, text) } else { text.clone() })
     }
 }
 
 /// Prints help text for `statement`, as command output (spec §5.6).
-priv fn Runner.show(r: Runner, statement: str, help: Help) needs { std.sys.Stdio } {
+priv fn Runner.show(mut r: Runner, statement: str, help: Help) needs { std.sys.Stdio } {
     if r.mode is .RScript(echo) {
         let text = r.painter.help(help)
-        out_line(if echo { r.painter.command(statement, text) } else { text })
+        r.out(if echo { r.painter.command(statement, text) } else { text })
     }
 }
 
@@ -265,12 +291,12 @@ pub fn Runner.load(mut r: Runner, mut s: Session, path: str, at: Span, dir: Opti
         let count = if ran.statements == 1 { "1 statement" } else { "${ran.statements} statements" }
         let failed = if ran.failed == 0 { "" } else { ", ${ran.failed} failed" }
         let stopped = if ran.interrupted { ", interrupted" } else { "" }
-        err_line("loaded $full: $count$failed$stopped")
+        r.err("loaded $full: $count$failed$stopped")
     }
     ran
 }
 
-priv fn Runner.print(r: Runner, o: Outcome, st: Statement, name: str) needs { std.sys.Stdio } {
+priv fn Runner.print(mut r: Runner, o: Outcome, st: Statement, name: str) needs { std.sys.Stdio } {
     let .RScript(echo) = r.mode else { return }
     let text: Option<str> = match o {
         // With --echo, comment lines and blank lines are copied, for context.
@@ -282,12 +308,12 @@ priv fn Runner.print(r: Runner, o: Outcome, st: Statement, name: str) needs { st
         .OMessage(text) => if echo { .Some(r.painter.command(st.text, text)) } else { .Some(text.clone()) }
         _ => .Some(r.painter.outcome(o))
     }
-    if text is .Some(t) { out_line(t) }
+    if text is .Some(t) { r.out(t) }
     if o is .OValue { note, .. } {
-        if note is .Some(n) { err_line("$name:${st.line}: note: $n") }
+        if note is .Some(n) { r.err("$name:${st.line}: note: $n") }
     }
 }
 
-priv fn Runner.report(r: Runner, d: Diagnostic, st: Statement, name: str) needs { std.sys.Stdio } {
-    err_line(r.painter.diagnostic(d, st.text, "$name:${line_of(d, st)}: "))
+priv fn Runner.report(mut r: Runner, d: Diagnostic, st: Statement, name: str) needs { std.sys.Stdio } {
+    r.err(r.painter.diagnostic(d, st.text, "$name:${line_of(d, st)}: "))
 }

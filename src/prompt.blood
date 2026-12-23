@@ -1,0 +1,399 @@
+// Prompt templates (spec §5.10).
+//
+// A template is text with brace groups: placeholders (`{time}`, `{ans:8}`), styles
+// (`{bold green}`, `{@keyword}`) and `{reset}`. It is parsed once and rendered before each line.
+namespace bloodcalc
+
+/// The default prompts (spec §5.3, §5.10.1): the time and the statement number, a mark after a
+/// failure, the last result, and `❯`; while a block is open, the depth and `...`. Colours come
+/// from the theme.
+pub const DEFAULT_PROMPT: str = "{@paren}{time} [{@number}{n}{@paren}]{reset} {@error}{status}{reset}{@result}{ans}{reset} {@keyword}❯{reset} "
+pub const DEFAULT_CONTINUATION: str = "{@paren}{depth}...{reset} {@keyword}❯{reset} "
+
+/// A prompt for when a default does not parse, which a test rules out.
+priv const FALLBACK_PROMPT: str = "> "
+
+/// The width of `{ans}` without an argument.
+priv const ANS_WIDTH: u64 = 8
+
+@derive(Eq, Show)
+pub enum Field {
+    FTime(str)
+    FDate(str)
+    FNumber
+    FAns(u64)
+    FStatus(str)
+    FPrecision
+    FDisplay
+    FBase
+    FUnits
+    FCompare
+    FVars
+    FFuncs
+    FDepth
+}
+
+@derive(Eq, Show)
+pub enum PromptPiece {
+    PText(str)
+    /// An escape sequence that starts a style.
+    PStyle(str)
+    /// The style of a theme part.
+    PPart(Part)
+    PReset
+    PField(Field)
+}
+
+/// A parsed prompt template.
+@derive(Eq, Show)
+pub struct Template {
+    pub pieces: Vec<PromptPiece>
+}
+
+/// The local time, as the clock and the time zone give it.
+pub struct LocalTime {
+    pub dt: std.time.DateTime
+    /// Seconds east of UTC.
+    pub offset: i64
+    pub abbrev: str
+}
+
+/// What a template needs to know when it is rendered.
+pub struct PromptContext {
+    pub now: LocalTime
+    /// The number of the next statement, from 1.
+    pub number: u64
+    /// The last statement failed.
+    pub failed: bool
+    /// Open blocks.
+    pub depth: u64
+    pub config: Config
+}
+
+pub struct PromptError {
+    pub message: str
+}
+
+/// Parses a template. Problems are errors that name the brace group.
+pub fn parse_template(text: str) -> Template fails { PromptError } {
+    if text.contains("\n") || text.contains("\r") { fail PromptError { message: "a prompt cannot contain a line break" } }
+    let pieces: Vec<PromptPiece> = []
+    let literal = ""
+    let cs = chars_of(text)
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i]
+        i += 1
+        if c == 0x7B && i < cs.len() && cs[i] == 0x7B {
+            i += 1
+            literal.push("{")
+        } else if c == 0x7D && i < cs.len() && cs[i] == 0x7D {
+            i += 1
+            literal.push("}")
+        } else if c == 0x7D {
+            fail PromptError { message: "a `}` without a `{`; write `}}` for a brace" }
+        } else if c == 0x7B {
+            let start = i
+            while i < cs.len() && cs[i] != 0x7D { i += 1 }
+            let group = text_of(cs, start, i)
+            if i >= cs.len() { fail PromptError { message: "`{$group` is not closed; write `{{` for a brace" } }
+            i += 1
+            if !literal.is_empty() {
+                pieces.push(.PText(literal.clone()))
+                literal = ""
+            }
+            pieces.push(template_piece(group)?)
+        } else {
+            literal.push(char_text(c))
+        }
+    }
+    if !literal.is_empty() { pieces.push(.PText(literal)) }
+    Template { pieces }
+}
+
+/// One brace group, without the braces.
+priv fn template_piece(group: str) -> PromptPiece fails { PromptError } {
+    if group == "reset" { return .PReset }
+    if group.starts_with("@") {
+        let name = group[1..].clone()
+        let .Some(part) = part_named(name) else { fail PromptError { message: "`{$group}`: unknown theme part `$name`" } }
+        return .PPart(part)
+    }
+    let name = group.clone()
+    let argument: Option<str> = .None
+    if (try group.find(":")) is .Ok(k) {
+        name = group[0..k].clone()
+        argument = .Some(group[k + 1..].clone())
+    }
+    let takes_none = argument is .None
+    if name == "time" || name == "date" {
+        let default = if name == "time" { "%H:%M:%S" } else { "%Y-%m-%d" }
+        let format = argument ?? default
+        // Find a bad format now, not when the prompt is shown.
+        if check_strftime(format) is .Some(problem) { fail PromptError { message: "`{$group}`: $problem" } }
+        return if name == "time" { .PField(.FTime(format)) } else { .PField(.FDate(format)) }
+    }
+    if name == "ans" {
+        let .Some(width) = argument else { return .PField(.FAns(ANS_WIDTH)) }
+        if width.is_empty() || width.len() > 18 || !all_digits(width) {
+            fail PromptError { message: "`{$group}`: the width must be a whole number, such as {ans:8}" }
+        }
+        let w: u64 = 0
+        let j: u64 = 0
+        while j < width.len() {
+            w = w * 10 + (width.byte(j) - 0x30).to_u64()
+            j += 1
+        }
+        return .PField(.FAns(w))
+    }
+    if name == "status" { return .PField(.FStatus(argument ?? "✗ ")) }
+    let field: Option<Field> = if name == "n" { .Some(.FNumber) }
+        else if name == "precision" { .Some(.FPrecision) }
+        else if name == "display" { .Some(.FDisplay) }
+        else if name == "base" { .Some(.FBase) }
+        else if name == "units" { .Some(.FUnits) }
+        else if name == "compare" { .Some(.FCompare) }
+        else if name == "vars" { .Some(.FVars) }
+        else if name == "funcs" { .Some(.FFuncs) }
+        else if name == "depth" { .Some(.FDepth) }
+        else { .None }
+    if field is .Some(f) {
+        if !takes_none { fail PromptError { message: "`{$name}` takes no argument" } }
+        return .PField(f.clone())
+    }
+    let r = try sgr(group)
+    match r {
+        .Ok(sequence) => .PStyle(sequence)
+        .Err(_) => fail PromptError { message: "unknown placeholder or style `{$group}`" }
+    }
+}
+
+/// The directives std's civil formatter knows.
+priv const CIVIL_DIRECTIVES: str = "YymdeHMSNaAbBFT%"
+/// The directives worked out here.
+priv const EXTRA_DIRECTIVES: str = "IpPklDRzZnt"
+
+/// A problem with a strftime format, or `.None`.
+priv fn check_strftime(format: str) -> Option<str> {
+    let i: u64 = 0
+    while i < format.len() {
+        if format.byte(i) == 0x25 {
+            if i + 1 >= format.len() { return .Some("strftime formatting failed: expected a directive after `%`") }
+            let d = format[i + 1..i + 2].clone()
+            if !CIVIL_DIRECTIVES.contains(d) && !EXTRA_DIRECTIVES.contains(d) {
+                if format.byte(i + 1) >= 0x80 { return .Some("strftime formatting failed: unknown directive after `%`") }
+                return .Some("strftime formatting failed: unknown directive `%$d`")
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn padded(n: u64) -> str { if n < 10 { " $n" } else { "$n" } }
+
+/// `t` formatted by `format`, which `check_strftime` accepted.
+pub fn strftime(t: LocalTime, format: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < format.len() {
+        let start = i
+        while i < format.len() && format.byte(i) != 0x25 { i += 1 }
+        if i > start { out.push(format[start..i].clone()) }
+        if i + 1 >= format.len() {
+            if i < format.len() { out.push("%") }
+            break
+        }
+        let d = format[i + 1..i + 2].clone()
+        i += 2
+        if CIVIL_DIRECTIVES.contains(d) {
+            out.push(std.time.format_civil(t.dt, "%$d"))
+            continue
+        }
+        let hour = parse_u64(std.time.format_civil(t.dt, "%H"))
+        let h12 = if hour % 12 == 0 { 12 } else { hour % 12 }
+        if d == "I" { out.push(two(h12)) }
+        else if d == "l" { out.push(padded(h12)) }
+        else if d == "k" { out.push(padded(hour)) }
+        else if d == "p" { out.push(if hour < 12 { "AM" } else { "PM" }) }
+        else if d == "P" { out.push(if hour < 12 { "am" } else { "pm" }) }
+        else if d == "D" { out.push(std.time.format_civil(t.dt, "%m/%d/%y")) }
+        else if d == "R" { out.push(std.time.format_civil(t.dt, "%H:%M")) }
+        else if d == "n" { out.push("\n") }
+        else if d == "t" { out.push("\t") }
+        else if d == "Z" { out.push(t.abbrev) }
+        else if d == "z" {
+            let o = t.offset
+            let sign = if o < 0 { "-" } else { "+" }
+            let a = o.unsigned_abs()
+            out.push("$sign${two(a / 3600)}${two(a / 60 % 60)}")
+        }
+    }
+    out
+}
+
+priv fn parse_u64(s: str) -> u64 {
+    let n: u64 = 0
+    let j: u64 = 0
+    while j < s.len() {
+        let b = s.byte(j)
+        if b >= 0x30 && b <= 0x39 { n = n * 10 + (b - 0x30).to_u64() }
+        j += 1
+    }
+    n
+}
+
+/// The local time zone: `TZ` (a zone name or a file), else `/etc/localtime`, else UTC.
+pub fn local_zone() -> time.TimeZone needs { std.sys.Env, std.sys.Fs } {
+    let tz = std.sys.Env.var("TZ") ?? ""
+    if tz.starts_with(":") { tz = tz[1..].clone() }
+    if !tz.is_empty() {
+        if tz.starts_with("/") {
+            let z: Option<time.TimeZone> = try zone_from_file(tz)
+            if z is .Some(zone) { return zone }
+        } else {
+            let r = try { time.load_system(tz)? } catch {
+                time.TzError { .. } => time.TimeZone.utc()
+                std.sys.IoError { .. } => time.TimeZone.utc()
+            }
+            return r
+        }
+        return time.TimeZone.utc()
+    }
+    let z: Option<time.TimeZone> = try zone_from_file("/etc/localtime")
+    if z is .Some(zone) { return zone }
+    time.TimeZone.utc()
+}
+
+priv fn zone_from_file(path: str) -> time.TimeZone needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    time.TimeZone.parse(bytes)?
+}
+
+/// The local time now in `zone`.
+pub fn local_now(zone: time.TimeZone) -> LocalTime needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let secs = std.i64.div_floor(t.ns, 1_000_000_000)
+    let info = zone.offset_at(secs)
+    let offset = info.offset_secs.to_i64()
+    LocalTime { dt: std.time.at_offset(t, offset), offset, abbrev: info.abbrev.clone() }
+}
+
+/// Renders the template: the plain text, for the line editor to measure, and the styled text,
+/// to show. With `colour` off, both are the plain text.
+pub fn Template.render(t: Template, c: PromptContext, mut session: Session, theme: Theme, colour: bool) -> (str, str) {
+    let plain = ""
+    let styled = ""
+    let styled_now = false
+    // A space right after a value that is empty is dropped, so that `{ans} ` leaves no gap
+    // before the first result. Styles in between do not count (spec §5.10.1).
+    let after_empty = false
+    for piece in t.pieces {
+        let start: Option<str> = .None
+        match piece {
+            .PText(text) => {
+                let shown = if after_empty && text.starts_with(" ") { text[1..].clone() } else { text.clone() }
+                after_empty = false
+                plain.push(shown)
+                styled.push(shown)
+            }
+            .PStyle(sequence) => if colour { start = .Some(sequence.clone()) }
+            .PPart(part) => if colour { start = .Some(theme.style(part)) }
+            .PReset => if colour { start = .Some("") }
+            .PField(field) => {
+                let value = clean(field_value(field, c, mut session))
+                after_empty = value.is_empty()
+                plain.push(value)
+                styled.push(value)
+            }
+        }
+        if start is .Some(sequence) {
+            if styled_now { styled.push(RESET) }
+            styled.push(sequence)
+            styled_now = !sequence.is_empty()
+        }
+    }
+    if styled_now { styled.push(RESET) }
+    (plain, styled)
+}
+
+priv fn field_value(field: Field, c: PromptContext, mut session: Session) -> str {
+    match field {
+        .FTime(format) => strftime(c.now, format)
+        .FDate(format) => strftime(c.now, format)
+        .FNumber => "${c.number}"
+        .FAns(width) => session.summary(width).ans ?? ""
+        .FStatus(text) => if c.failed { text.clone() } else { "" }
+        .FPrecision => "${c.config.precision}"
+        .FDisplay => match c.config.display {
+            .Fraction => "fraction"
+            .Decimal => "decimal"
+        }
+        .FBase => match c.config.base {
+            10 => "dec"
+            16 => "hex"
+            8 => "oct"
+            2 => "bin"
+            b => "$b"
+        }
+        .FUnits => match c.config.units {
+            .Best => "best"
+            .Base => "base"
+            .Written => "written"
+        }
+        .FCompare => match c.config.compare {
+            .Strict => "strict"
+            .Tolerant => "tolerant"
+        }
+        .FVars => "${session.summary(0).variables}"
+        .FFuncs => "${session.summary(0).functions}"
+        .FDepth => "${c.depth}"
+    }
+}
+
+/// Whether `c` is a control character (Unicode category Cc).
+priv fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7F && c < 0xA0) }
+
+/// A value without control characters, so that it cannot break the line or add a style.
+priv fn clean(value: str) -> str {
+    let cs = chars_of(value)
+    let any = false
+    for c in cs { if is_control(c) { any = true } }
+    if !any { return value.clone() }
+    let out = ""
+    for c in cs { out.push(if is_control(c) { " " } else { char_text(c) }) }
+    out
+}
+
+/// The prompts to use: the config file's templates, or the defaults. A template with a problem
+/// gives a warning and its default is used.
+pub fn prompt_templates(prompt: Option<str>, continuation: Option<str>, mut warnings: Vec<str>) -> (Template, Template) needs { std.sys.Env } {
+    let main = load_template("prompt", prompt, DEFAULT_PROMPT, mut warnings)
+    let cont = load_template("continuation_prompt", continuation, DEFAULT_CONTINUATION, mut warnings)
+    (main, cont)
+}
+
+priv fn default_template(text: str) -> Template {
+    let r = try parse_template(text)
+    match r {
+        .Ok(t) => t.clone()
+        .Err(_) => Template { pieces: [.PText(FALLBACK_PROMPT)] }
+    }
+}
+
+priv fn load_template(key: str, text: Option<str>, default: str, mut warnings: Vec<str>) -> Template needs { std.sys.Env } {
+    let .Some(t) = text else { return default_template(default) }
+    let r = try parse_template(t)
+    match r {
+        .Ok(template) => template.clone()
+        .Err(e) => {
+            let path = config_path() ?? "config.toml"
+            warnings.push("$path: `$key`: ${e.message}; using the default prompt")
+            default_template(default)
+        }
+    }
+}

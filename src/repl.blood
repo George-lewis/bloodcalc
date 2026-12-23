@@ -1,0 +1,130 @@
+// The interactive loop (spec §5.3).
+namespace bloodcalc
+
+/// The prompt templates: the main one, and the one while a block is open (spec §5.3, §5.10).
+pub struct Prompts {
+    pub main: Template
+    pub continuation: Template
+}
+
+/// Runs the REPL until Ctrl-D on an empty line or `:quit`. Output goes through `r`, which keeps
+/// what each statement prints, for `:copy`. `zone` is the local time zone, for the prompt.
+pub fn repl_run(mut session: Session, mut editor: Editor, prompts: Prompts, mut r: Runner, zone: time.TimeZone) needs { std.sys.Host } {
+    r.keep = true
+    let statement = ""
+    // For `{status}`. `{n}` comes from the session, which numbers statements (spec §3.5).
+    let failed = false
+    // The plain text that the last statement printed, for `:copy`.
+    let last_output: Option<str> = .None
+    loop {
+        let (prompt, styled) = render_prompt(mut session, prompts, statement, failed, r.painter, zone)
+        let read = editor.read(prompt, styled)
+        match read {
+            .RLine(line) => {
+                if !statement.is_empty() { statement.push("\n") }
+                statement.push(line)
+                if is_incomplete(statement) { continue }
+                let current = statement.clone()
+                statement = ""
+                r.kept = ""
+                let result = try session.execute(current)
+                let empty = match result {
+                    .Ok(o) => o is .OEmpty
+                    .Err(_) => false
+                }
+                if !empty {
+                    let warnings: Vec<str> = []
+                    editor.remember(current, mut warnings)
+                    for w in warnings { r.err("warning: $w") }
+                    failed = result is .Err(_)
+                }
+                let command: Option<Program> = .None
+                let failure: Option<Diagnostic> = .None
+                if result is .Ok(o) {
+                    let pc = try program_command(o)
+                    match pc {
+                        .Ok(p) => command = p.clone()
+                        .Err(d) => failure = .Some(d.clone())
+                    }
+                }
+                // `:clear` clears the screen through the line editor (spec §5.3).
+                if command is .Some(.PClear) {
+                    editor.clear_screen()
+                    continue
+                }
+                // `:copy` puts the output of the last statement on the clipboard (spec §5.3).
+                if command is .Some(.PCopy { at }) {
+                    failed = !copy_output(last_output, current, at, mut r)
+                    continue
+                }
+                if failure is .Some(d) {
+                    failed = true
+                    r.err(r.painter.diagnostic(d, current, ""))
+                } else if command is .Some(p) {
+                    let done = try r.program(mut session, p, current, .None)
+                    match done {
+                        .Ok(.DQuit) => return
+                        .Ok(.DRan(ran)) => failed = !ran.ok()
+                        .Err(d) => {
+                            failed = true
+                            r.err(r.painter.diagnostic(d, current, ""))
+                        }
+                    }
+                } else {
+                    match result {
+                        .Ok(o) => {
+                            if !(o is .OEmpty) {
+                                // A command is shown before its output, as everywhere (spec §5.6).
+                                let text = match o {
+                                    .OMessage(t) => r.painter.command(current, t)
+                                    _ => r.painter.outcome(o)
+                                }
+                                r.out(text)
+                                if format_note(o) is .Some(note) { r.err(note) }
+                            }
+                        }
+                        .Err(d) => r.err(r.painter.diagnostic(d, current, ""))
+                    }
+                }
+                if kept_text(r.kept) is .Some(text) { last_output = .Some(text) }
+            }
+            // Ctrl-C discards the line, or the whole statement in a block.
+            .RInterrupted => statement = ""
+            // Ctrl-D in an open block discards it; on an empty line it exits.
+            .REof => {
+                if statement.is_empty() { return }
+                statement = ""
+            }
+        }
+    }
+}
+
+/// The prompt as plain text and as shown: the continuation prompt while a block is open in
+/// `statement` (spec §5.3).
+priv fn render_prompt(mut session: Session, prompts: Prompts, statement: str, failed: bool, painter: Painter, zone: time.TimeZone) -> (str, str) needs { std.sys.Clock } {
+    let template = if statement.is_empty() { prompts.main } else { prompts.continuation }
+    let context = PromptContext {
+        now: local_now(zone),
+        number: session.next_statement,
+        failed,
+        depth: open_blocks(statement),
+        config: session.config,
+    }
+    template.render(context, mut session, painter.theme, painter.out)
+}
+
+/// `:copy`: puts `last`, the plain text that the last statement printed, on the terminal's
+/// clipboard, and says how many lines it was (spec §5.3). Returns false if there was nothing to
+/// copy.
+priv fn copy_output(last: Option<str>, statement: str, at: Span, mut r: Runner) -> bool needs { std.sys.Stdio } {
+    let .Some(text) = last else {
+        let d = diag(.InvalidArgument, "nothing to copy yet", at)
+        r.err(r.painter.diagnostic(d, statement, ""))
+        return false
+    }
+    let lines = text.split("\n").len()
+    let message = if lines == 1 { "Copied 1 line" } else { "Copied $lines lines" }
+    r.raw(osc52(text))
+    r.out(r.painter.command(statement, message))
+    true
+}

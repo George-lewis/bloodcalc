@@ -1,0 +1,571 @@
+// The line editor of the interactive mode (spec §5.3) and its history (§5.3.1).
+//
+// The terminal is in raw mode only while a line is read; statements run with the terminal as
+// it was, so that their output and Ctrl-C work as usual. Keys follow Emacs, as in most line
+// editors.
+namespace bloodcalc
+
+/// What reading a line gave.
+@derive(Eq, Show)
+pub enum ReadResult {
+    RLine(str)
+    /// Ctrl-C.
+    RInterrupted
+    /// Ctrl-D, or the end of the input.
+    REof
+}
+
+/// The most entries the history keeps.
+pub const MAX_HISTORY: u64 = 1000
+
+/// The first line of a history file in the format that escapes line breaks.
+priv const HISTORY_HEADER: str = "#V2"
+
+@derive(Copy, Eq, Show)
+priv enum Key {
+    KChar(u32)
+    KEnter
+    KBackspace
+    KDelete
+    KLeft
+    KRight
+    KUp
+    KDown
+    KHome
+    KEnd
+    KWordLeft
+    KWordRight
+    KKillEnd
+    KKillStart
+    KDeleteWordBack
+    KDeleteWordForward
+    KTranspose
+    KClear
+    KInterrupt
+    KEof
+    KIgnore
+}
+
+/// The line editor. In scripted mode (for tests) lines come from `script`, and the prompts,
+/// history and screen clears are recorded instead of shown.
+pub struct Editor {
+    pub history: Vec<str>
+    history_path: Option<str>
+    theme: Theme
+    colour: bool
+    /// Input read but not used yet: the rest of a paste.
+    pending: Vec<u8>
+    /// The row of the cursor below the prompt's first row, at the last draw.
+    cursor_row: u64
+    pub scripted: bool
+    pub script: Vec<ReadResult>
+    pub prompts_seen: Vec<str>
+    pub clears: u64
+}
+
+/// An editor that reads `script` instead of the terminal.
+pub fn scripted_editor(script: Vec<ReadResult>) -> Editor {
+    Editor {
+        history: [], history_path: .None, theme: Theme.empty(), colour: false, pending: [],
+        cursor_row: 0, scripted: true, script: script.clone(), prompts_seen: [], clears: 0,
+    }
+}
+
+/// The editor of the terminal, with history kept in `history_path` when it can be used. A
+/// problem with it is a warning, added to `warnings`, and history is then kept only for this
+/// session.
+pub fn editor_new(history_path: Option<str>, theme: Theme, colour: bool, mut warnings: Vec<str>) -> Editor needs { std.sys.Fs } {
+    let e = Editor {
+        history: [], history_path: .None, theme: theme.clone(), colour, pending: [], cursor_row: 0,
+        scripted: false, script: [], prompts_seen: [], clears: 0,
+    }
+    let .Some(path) = history_path else { return e }
+    let problem: Option<str> = .None
+    if folder_of(path) is .Some(dir) {
+        let made = try std.sys.Fs.make_dir_all(dir)
+        if made is .Err(err) { problem = .Some(os_error_text(err.kind)) }
+    }
+    if problem is .None {
+        let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+        if exists {
+            let text = try { std.sys.Fs.read_text(path)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    problem = .Some(os_error_text(kind))
+                    ""
+                }
+                std.Malformed { .. } => {
+                    problem = .Some("stream did not contain valid UTF-8")
+                    ""
+                }
+            }
+            if problem is .None { e.history = parse_history(text) }
+        }
+    }
+    match problem {
+        .Some(p) => warnings.push(history_warning(path, p))
+        .None => e.history_path = .Some(path.clone())
+    }
+    e
+}
+
+priv fn history_warning(path: str, problem: str) -> str {
+    "history file $path cannot be used ($problem); history is kept for this session only"
+}
+
+/// The entries of a history file: one a line; in the `#V2` format, `\n` and `\\` are escapes.
+pub fn parse_history(text: str) -> Vec<str> {
+    let lines = text.split("\n")
+    let entries: Vec<str> = []
+    let escaped = !lines.is_empty() && std.text.trim_end(lines[0]) == HISTORY_HEADER
+    let i: u64 = if escaped { 1 } else { 0 }
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1
+        if line.is_empty() { continue }
+        entries.push(if escaped { unescape_entry(line) } else { line })
+    }
+    // Only the newest entries are kept.
+    if entries.len() > MAX_HISTORY {
+        let kept: Vec<str> = []
+        let j = entries.len() - MAX_HISTORY
+        while j < entries.len() {
+            kept.push(entries[j].clone())
+            j += 1
+        }
+        return kept
+    }
+    entries
+}
+
+priv fn unescape_entry(line: str) -> str {
+    if !line.contains("\\") { return line.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < line.len() {
+        let start = i
+        while i < line.len() && line.byte(i) != 0x5C { i += 1 }
+        out.push(line[start..i].clone())
+        if i >= line.len() { break }
+        if i + 1 < line.len() && line.byte(i + 1) == 0x6E {
+            out.push("\n")
+            i += 2
+        } else if i + 1 < line.len() && line.byte(i + 1) == 0x5C {
+            out.push("\\")
+            i += 2
+        } else {
+            out.push("\\")
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn escape_entry(entry: str) -> str { entry.replace("\\", "\\\\").replace("\n", "\\n") }
+
+/// Adds an accepted statement to the history, and appends it to the history file at once, so
+/// that history survives a crash. The same entry twice in a row is kept once.
+pub fn Editor.remember(mut e: Editor, entry: str, mut warnings: Vec<str>) needs { std.sys.Fs } {
+    if entry.is_empty() { return }
+    if !e.history.is_empty() && e.history[e.history.len() - 1] == entry { return }
+    e.history.push(entry.clone())
+    if e.history.len() > MAX_HISTORY { let _ = try e.history.remove(0) }
+    let .Some(path) = e.history_path else { return }
+    let r = try append_history(path, entry)
+    if r is .Err(err) {
+        warnings.push(history_warning(path, os_error_text(err.kind)))
+        e.history_path = .None
+    }
+}
+
+priv fn append_history(path: str, entry: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    let empty = if exists { ((try std.sys.Fs.read(path)).ok() ?? []).is_empty() } else { true }
+    let text = if empty { "$HISTORY_HEADER\n${escape_entry(entry)}\n" } else { "${escape_entry(entry)}\n" }
+    let fd = std.sys.Fs.open(path, .Append)?
+    let r = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+/// Clears the screen (`:clear`, Ctrl-L).
+pub fn Editor.clear_screen(mut e: Editor) needs { std.sys.Stdio } {
+    if e.scripted {
+        e.clears += 1
+        return
+    }
+    write_terminal(CLEAR_SCREEN)
+}
+
+priv fn write_terminal(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(text) }
+
+/// Reads a line after `prompt`, which is shown as `styled`.
+pub fn Editor.read(mut e: Editor, prompt: str, styled: str) -> ReadResult needs { std.sys.Stdio, std.sys.Tty } {
+    if e.scripted {
+        e.prompts_seen.push(prompt.clone())
+        if e.script.is_empty() { return .REof }
+        return (try e.script.remove(0)).ok() ?? .REof
+    }
+    let stdin = std.os.from_raw(0)
+    let saved_r = try std.sys.Tty.raw_mode(stdin)
+    let _ = std.os.into_raw(move stdin)
+    let .Ok(saved) = saved_r else { return e.read_cooked(prompt, styled) }
+    let result = e.edit(prompt, styled)
+    let stdin2 = std.os.from_raw(0)
+    let _ = try std.sys.Tty.restore(stdin2, saved)
+    let _ = std.os.into_raw(move stdin2)
+    result
+}
+
+/// Without raw mode: the prompt, then a line as the terminal gives it.
+priv fn Editor.read_cooked(mut e: Editor, prompt: str, styled: str) -> ReadResult needs { std.sys.Stdio } {
+    write_terminal(if e.colour { styled } else { prompt })
+    loop {
+        let nl: Option<u64> = .None
+        let i: u64 = 0
+        while i < e.pending.len() {
+            if e.pending[i] == 0x0A {
+                nl = .Some(i)
+                break
+            }
+            i += 1
+        }
+        if nl is .Some(k) {
+            let bytes: Vec<u8> = []
+            let j: u64 = 0
+            while j < k {
+                bytes.push(e.pending[j])
+                j += 1
+            }
+            e.drop_pending(k + 1)
+            let line = std.text.from_utf8(bytes) ?? ""
+            return .RLine(if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line })
+        }
+        if !e.fill() { return .REof }
+    }
+}
+
+/// Reads more input into `pending`; false at the end of the input.
+priv fn Editor.fill(mut e: Editor) -> bool needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in(mut b) ?? 0
+    if n == 0 { return false }
+    for x in b.view_of() { e.pending.push(x) }
+    true
+}
+
+priv fn Editor.drop_pending(mut e: Editor, n: u64) {
+    let rest: Vec<u8> = []
+    let i = n
+    while i < e.pending.len() {
+        rest.push(e.pending[i])
+        i += 1
+    }
+    e.pending = rest
+}
+
+/// The next key, reading more input when a key is not complete; `.None` at the end of the input.
+priv fn Editor.next_key(mut e: Editor) -> Option<Key> needs { std.sys.Stdio } {
+    loop {
+        if !e.pending.is_empty() {
+            let (key, used) = decode_key(e.pending)
+            if used > 0 {
+                e.drop_pending(used)
+                return .Some(key)
+            }
+        }
+        if !e.fill() {
+            if e.pending.is_empty() { return .None }
+            // An incomplete sequence at the end of the input: drop it.
+            e.pending = []
+            return .None
+        }
+    }
+}
+
+/// The key at the start of `b`, and how many bytes it used; 0 bytes if more are needed.
+priv fn decode_key(b: [u8]) -> (Key, u64) {
+    let c = b[0]
+    if c == 0x1B {
+        if b.len() == 1 { return (.KIgnore, 1) }
+        let d = b[1]
+        if d == 0x5B {
+            // CSI: parameter bytes, then a final byte from `@` to `~`.
+            let i: u64 = 2
+            while i < b.len() && !(b[i] >= 0x40 && b[i] <= 0x7E) { i += 1 }
+            if i >= b.len() { return (.KIgnore, 0) }
+            let params = std.text.from_utf8_slice(b[2..i]) ?? ""
+            return (csi_key(params, b[i]), i + 1)
+        }
+        if d == 0x4F {
+            if b.len() < 3 { return (.KIgnore, 0) }
+            let k: Key = match b[2] {
+                0x41 => .KUp
+                0x42 => .KDown
+                0x43 => .KRight
+                0x44 => .KLeft
+                0x48 => .KHome
+                0x46 => .KEnd
+                _ => .KIgnore
+            }
+            return (k, 3)
+        }
+        // Alt and a key.
+        let k: Key = match d {
+            0x62 => .KWordLeft
+            0x66 => .KWordRight
+            0x64 => .KDeleteWordForward
+            0x7F => .KDeleteWordBack
+            0x08 => .KDeleteWordBack
+            _ => .KIgnore
+        }
+        return (k, 2)
+    }
+    if c == 0x0D || c == 0x0A { return (.KEnter, 1) }
+    if c == 0x7F || c == 0x08 { return (.KBackspace, 1) }
+    if c < 0x20 {
+        let k: Key = match c {
+            0x01 => .KHome
+            0x02 => .KLeft
+            0x03 => .KInterrupt
+            0x04 => .KEof
+            0x05 => .KEnd
+            0x06 => .KRight
+            0x0B => .KKillEnd
+            0x0C => .KClear
+            0x0E => .KDown
+            0x10 => .KUp
+            0x14 => .KTranspose
+            0x15 => .KKillStart
+            0x17 => .KDeleteWordBack
+            _ => .KIgnore
+        }
+        return (k, 1)
+    }
+    if c < 0x80 { return (.KChar(c.to_u32()), 1) }
+    // UTF-8.
+    let n: u64 = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else if c >= 0xC0 { 2 } else { 1 }
+    if n == 1 { return (.KIgnore, 1) }
+    if b.len() < n { return (.KIgnore, 0) }
+    let s = std.text.from_utf8_slice(b[0..n]) ?? ""
+    let cs = chars_of(s)
+    if cs.len() == 1 { return (.KChar(cs[0]), n) }
+    (.KIgnore, n)
+}
+
+priv fn csi_key(params: str, final: u8) -> Key {
+    let ctrl = params.ends_with(";5") || params.ends_with(";3")
+    match final {
+        0x41 => .KUp
+        0x42 => .KDown
+        0x43 => if ctrl { .KWordRight } else { .KRight }
+        0x44 => if ctrl { .KWordLeft } else { .KLeft }
+        0x48 => .KHome
+        0x46 => .KEnd
+        0x7E => {
+            if params == "1" || params == "7" { return .KHome }
+            if params == "4" || params == "8" { return .KEnd }
+            if params == "3" { return .KDelete }
+            .KIgnore
+        }
+        _ => .KIgnore
+    }
+}
+
+/// The line being edited.
+priv struct Line {
+    chars: Vec<u32>
+    /// The cursor, as a character index.
+    cursor: u64
+}
+
+priv fn Line.text(l: Line) -> str { text_of(l.chars, 0, l.chars.len()) }
+
+priv fn line_of_text(text: str) -> Line {
+    let cs = chars_of(text)
+    Line { chars: cs.clone(), cursor: cs.len() }
+}
+
+priv fn is_word(c: u32) -> bool { is_alnum(c) || c == 0x5F }
+
+/// The start of the word before the cursor.
+priv fn Line.word_start(l: Line) -> u64 {
+    let i = l.cursor
+    while i > 0 && !is_word(l.chars[i - 1]) { i -= 1 }
+    while i > 0 && is_word(l.chars[i - 1]) { i -= 1 }
+    i
+}
+
+/// The end of the word after the cursor.
+priv fn Line.word_end(l: Line) -> u64 {
+    let i = l.cursor
+    while i < l.chars.len() && !is_word(l.chars[i]) { i += 1 }
+    while i < l.chars.len() && is_word(l.chars[i]) { i += 1 }
+    i
+}
+
+priv fn Line.delete_range(mut l: Line, from: u64, to: u64) {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < l.chars.len() {
+        if i < from || i >= to { out.push(l.chars[i]) }
+        i += 1
+    }
+    l.chars = out
+    if l.cursor >= to { l.cursor -= to - from } else if l.cursor > from { l.cursor = from }
+}
+
+priv fn Line.insert(mut l: Line, c: u32) {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < l.chars.len() {
+        if i == l.cursor { out.push(c) }
+        out.push(l.chars[i])
+        i += 1
+    }
+    if l.cursor == l.chars.len() { out.push(c) }
+    l.chars = out
+    l.cursor += 1
+}
+
+/// Edits one line in raw mode.
+priv fn Editor.edit(mut e: Editor, prompt: str, styled: str) -> ReadResult needs { std.sys.Stdio, std.sys.Tty } {
+    let line = Line { chars: [], cursor: 0 }
+    // History browsing: the entry shown, and the line as it was before browsing.
+    let index = e.history.len()
+    let draft = ""
+    e.cursor_row = 0
+    e.draw(prompt, styled, line, true)
+    loop {
+        let .Some(key) = e.next_key() else {
+            e.finish(prompt, styled, line)
+            return if line.chars.is_empty() { .REof } else { .RLine(line.text()) }
+        }
+        match key {
+            .KEnter => {
+                e.finish(prompt, styled, line)
+                return .RLine(line.text())
+            }
+            .KInterrupt => {
+                e.finish(prompt, styled, line)
+                return .RInterrupted
+            }
+            .KEof => {
+                if line.chars.is_empty() {
+                    e.finish(prompt, styled, line)
+                    return .REof
+                }
+                if line.cursor < line.chars.len() { line.delete_range(line.cursor, line.cursor + 1) }
+            }
+            .KChar(c) => line.insert(c)
+            .KBackspace => if line.cursor > 0 { line.delete_range(line.cursor - 1, line.cursor) }
+            .KDelete => if line.cursor < line.chars.len() { line.delete_range(line.cursor, line.cursor + 1) }
+            .KLeft => if line.cursor > 0 { line.cursor -= 1 }
+            .KRight => if line.cursor < line.chars.len() { line.cursor += 1 }
+            .KHome => line.cursor = 0
+            .KEnd => line.cursor = line.chars.len()
+            .KWordLeft => line.cursor = line.word_start()
+            .KWordRight => line.cursor = line.word_end()
+            .KKillEnd => line.delete_range(line.cursor, line.chars.len())
+            .KKillStart => line.delete_range(0, line.cursor)
+            .KDeleteWordBack => line.delete_range(line.word_start(), line.cursor)
+            .KDeleteWordForward => line.delete_range(line.cursor, line.word_end())
+            .KTranspose => {
+                let n = line.chars.len()
+                if n >= 2 && line.cursor > 0 {
+                    let at = if line.cursor == n { n - 1 } else { line.cursor }
+                    let a = line.chars[at - 1]
+                    line.chars[at - 1] = line.chars[at]
+                    line.chars[at] = a
+                    line.cursor = at + 1
+                }
+            }
+            .KUp => {
+                if index > 0 {
+                    if index == e.history.len() { draft = line.text() }
+                    index -= 1
+                    line = line_of_text(e.history[index])
+                }
+            }
+            .KDown => {
+                if index < e.history.len() {
+                    index += 1
+                    line = line_of_text(if index == e.history.len() { draft } else { e.history[index].clone() })
+                }
+            }
+            .KClear => {
+                write_terminal(CLEAR_SCREEN)
+                e.cursor_row = 0
+            }
+            .KIgnore => {}
+        }
+        e.draw(prompt, styled, line, true)
+    }
+}
+
+/// The last draw of a line that is done, without the bracket pair, and a line break.
+priv fn Editor.finish(mut e: Editor, prompt: str, styled: str, line: Line) needs { std.sys.Stdio, std.sys.Tty } {
+    let end = Line { chars: line.chars.clone(), cursor: line.chars.len() }
+    e.draw(prompt, styled, end, false)
+    write_terminal("\r\n")
+    e.cursor_row = 0
+}
+
+/// The terminal's width in columns.
+priv fn terminal_columns() -> u64 needs { std.sys.Tty } {
+    let fd = std.os.from_raw(1)
+    let r = try std.sys.Tty.winsize(fd)
+    let _ = std.os.into_raw(move fd)
+    match r {
+        .Ok(w) => if w.cols == 0 { 80 } else { w.cols.to_u64() }
+        .Err(_) => 80
+    }
+}
+
+/// Row and column after placing a character `w` columns wide at (row, col).
+priv fn advance(row: u64, col: u64, w: u64, cols: u64) -> (u64, u64) {
+    if col + w > cols { return (row + 1, w) }
+    (row, col + w)
+}
+
+/// A position at the right edge is shown at the start of the next row.
+priv fn normalised(p: (u64, u64), cols: u64) -> (u64, u64) {
+    if p.1 >= cols { return (p.0 + 1, 0) }
+    p
+}
+
+/// Draws the prompt and the line, and puts the cursor in its place. With `pair`, the bracket
+/// that matches the one at the cursor is marked.
+priv fn Editor.draw(mut e: Editor, prompt: str, styled: str, line: Line, pair: bool) needs { std.sys.Stdio, std.sys.Tty } {
+    let cols = terminal_columns()
+    let out = ""
+    // Back to the prompt's first row, and clear from there.
+    if e.cursor_row > 0 { out.push("\u{1b}[${e.cursor_row}A") }
+    out.push("\r\u{1b}[J")
+    out.push(if e.colour { styled } else { prompt })
+    let text = line.text()
+    if e.colour {
+        let marked: Option<(u64, u64)> = if pair { matching_bracket(text, line.cursor) } else { .None }
+        out.push(paint_input(e.theme, text, marked))
+    } else {
+        out.push(text)
+    }
+    // Where the text ends and where the cursor goes.
+    let pos: (u64, u64) = (0, 0)
+    for c in chars_of(prompt) { pos = advance(pos.0, pos.1, char_width(c), cols) }
+    let cursor = pos
+    let i: u64 = 0
+    while i < line.chars.len() {
+        pos = advance(pos.0, pos.1, char_width(line.chars[i]), cols)
+        i += 1
+        if i == line.cursor { cursor = pos }
+    }
+    let end = normalised(pos, cols)
+    cursor = normalised(cursor, cols)
+    // At the right edge the terminal waits to wrap: go to the next row.
+    if pos.1 >= cols { out.push("\r\n") }
+    if end.0 > cursor.0 { out.push("\u{1b}[${end.0 - cursor.0}A") }
+    out.push("\r")
+    if cursor.1 > 0 { out.push("\u{1b}[${cursor.1}C") }
+    write_terminal(out)
+    e.cursor_row = cursor.0
+}

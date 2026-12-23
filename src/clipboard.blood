@@ -1,0 +1,79 @@
+// `:copy` (spec §5.3): the terminal's clipboard, through the OSC 52 escape sequence, and the
+// plain text of what a statement printed.
+namespace bloodcalc
+
+/// The escape sequence that asks the terminal to put `text` on the system clipboard (OSC 52).
+/// The terminal must support it; some need it turned on, such as tmux with `set-clipboard on`.
+pub fn osc52(text: str) -> str { "\u{1b}]52;c;${base64(text)}\u{7}" }
+
+priv const BASE64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn base64(text: str) -> str {
+    let out = ""
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let left = n - i
+        let b0 = text.byte(i).to_u64()
+        let b1 = if left > 1 { text.byte(i + 1).to_u64() } else { 0 }
+        let b2 = if left > 2 { text.byte(i + 2).to_u64() } else { 0 }
+        let v = (b0 << 16) | (b1 << 8) | b2
+        let k: u64 = 0
+        while k < 4 {
+            if k <= umin(left, 3) {
+                let d = (v >> (18 - 6 * k)) & 63
+                out.push(BASE64[d..d + 1].clone())
+            } else {
+                out.push("=")
+            }
+            k += 1
+        }
+        i += 3
+    }
+    out
+}
+
+/// `text` without terminal escape sequences: colours (`ESC [ … m`) and other controls.
+pub fn plain_text(text: str) -> str {
+    if !text.contains("\u{1b}") { return text.clone() }
+    let cs = chars_of(text)
+    let out = ""
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i]
+        i += 1
+        if c != 0x1B {
+            out.push(char_text(c))
+            continue
+        }
+        if i >= cs.len() { break }
+        let next = cs[i]
+        i += 1
+        if next == 0x5B {
+            // CSI: parameters, then one final character from `@` to `~`.
+            while i < cs.len() {
+                let f = cs[i]
+                i += 1
+                if f >= 0x40 && f <= 0x7E { break }
+            }
+        } else if next == 0x5D {
+            // OSC: up to BEL or ESC `\`.
+            while i < cs.len() {
+                let f = cs[i]
+                i += 1
+                if f == 0x07 { break }
+                if f == 0x1B && i < cs.len() && cs[i] == 0x5C {
+                    i += 1
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The plain text of what was kept, without trailing whitespace, unless it is empty.
+pub fn kept_text(kept: str) -> Option<str> {
+    let text = std.text.trim_end(plain_text(kept))
+    if text.is_empty() { .None } else { .Some(text) }
+}

@@ -1,0 +1,95 @@
+// Prompt templates.
+namespace bloodcalc
+
+/// A session with `$ans` = 2/3, two variables and one function.
+priv fn prompt_session() -> Session {
+    let s = session_new(Config.defaults(), 0)
+    let _ = try s.execute("$$a = 1")
+    let _ = try s.execute("$$b = 2")
+    let _ = try s.execute("#f $$x = $$x")
+    let _ = try s.execute("2/3")
+    s
+}
+
+priv fn render_with(text: str, failed: bool, colour: bool) -> (str, str) fails { PromptError, std.Malformed } {
+    let s = prompt_session()
+    let t = std.time.parse_rfc3339("2026-12-14T19:54:07Z")?
+    let now = LocalTime { dt: std.time.at_offset(t, 0), offset: 0, abbrev: "UTC" }
+    let c = PromptContext { now, number: 7, failed, depth: 2, config: Config.defaults() }
+    parse_template(text)?.render(c, mut s, Theme.default_theme(), colour)
+}
+
+priv fn prender(text: str) -> str fails { PromptError, std.Malformed } { render_with(text, false, false)?.0 }
+
+priv fn template_problem(text: str) -> str {
+    let r = try parse_template(text)
+    match r {
+        .Ok(_) => "no problem"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "prompt placeholders" {
+    assert prender("> ")? == "> "
+    assert prender("{time} ")? == "19:54:07 "
+    assert prender("{time:%H:%M}|{date}")? == "19:54|2026-12-14"
+    assert prender("{time:%I:%M %p %l %k %D %R %z %Z %a %b}")? == "07:54 PM  7 19 12/14/26 19:54 +0000 UTC Mon Dec"
+    assert prender("[{n}] ")? == "[7] "
+    assert prender("{ans}|{ans:12}|{ans:0}")? == "0.666667|0.6666666667|0.6666666667"
+    assert prender("{precision} {display} {base} {units} {compare}")? == "10 decimal dec written tolerant"
+    assert prender("{vars} {funcs} {depth}")? == "2 1 2"
+    assert prender("{{x}}")? == "{x}"
+    assert prender("{status}> ")? == "> "
+    assert render_with("{status}> ", true, false)?.0 == "✗ > "
+    assert render_with("{status:ERR }> ", true, false)?.0 == "ERR > "
+}
+
+test "prompt styles" {
+    // Without colour, styles are left out.
+    let (p1, s1) = render_with("{bold green}a{reset}b", false, false)?
+    assert p1 == "ab" && s1 == "ab"
+    // With colour, the plain text is still plain; each style ends before the next.
+    let (plain, styled) = render_with("{bold green}a{#ff8800}b{reset}c{@hint}d", false, true)?
+    assert plain == "abcd"
+    assert styled == "\u{1b}[1;32ma\u{1b}[0m\u{1b}[38;2;255;136;0mb\u{1b}[0mc\u{1b}[1;36md\u{1b}[0m"
+}
+
+test "prompt problems" {
+    assert template_problem("{tiem}> ") == "unknown placeholder or style `{tiem}`"
+    assert template_problem("{@nope}") == "`{@nope}`: unknown theme part `nope`"
+    assert template_problem("{n:3}") == "`{n}` takes no argument"
+    assert template_problem("{ans:x}").contains("whole number")
+    assert template_problem("{time:%!}").starts_with("`{time:%!}`: strftime formatting failed")
+    assert template_problem("{time").contains("not closed")
+    assert template_problem("a}b").contains("without a `{`")
+    assert template_problem("a\nb").contains("line break")
+    // A bad template gives a warning, and the default is used.
+    let warnings: Vec<str> = []
+    let (main, continuation) = provide { std.sys.Host } { prompt_templates(.Some("{tiem}"), .None, mut warnings) }
+    assert main == parse_template(DEFAULT_PROMPT)?
+    assert continuation == parse_template(DEFAULT_CONTINUATION)?
+    assert warnings.len() == 1
+    assert warnings[0].contains("`prompt`: unknown placeholder")
+}
+
+test "default prompts" {
+    assert prender(DEFAULT_PROMPT)? == "19:54:07 [7] 0.666667 ❯ "
+    assert render_with(DEFAULT_PROMPT, true, false)?.0 == "19:54:07 [7] ✗ 0.666667 ❯ "
+    assert prender(DEFAULT_CONTINUATION)? == "2... ❯ "
+}
+
+test "a space after an empty value is dropped" {
+    let t = std.time.parse_rfc3339("1970-01-01T00:00:00Z")?
+    let now = LocalTime { dt: std.time.at_offset(t, 0), offset: 0, abbrev: "UTC" }
+    let template = parse_template("[{n}] {status}{@result}{ans}{reset} ❯  x")?
+    let empty = session_new(Config.defaults(), 0)
+    let c = PromptContext { now, number: 1, failed: false, depth: 0, config: Config.defaults() }
+    assert template.render(c, mut empty, Theme.default_theme(), false).0 == "[1] ❯  x"
+    let two = session_new(Config.defaults(), 0)
+    let _ = try two.execute("2")
+    assert template.render(c, mut two, Theme.default_theme(), false).0 == "[1] 2 ❯  x"
+}
+
+test "values cannot break the prompt" {
+    assert clean("a\nb\u{1b}[1mc") == "a b [1mc"
+}
