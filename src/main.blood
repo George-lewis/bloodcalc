@@ -42,11 +42,43 @@ priv fn read_stdin() -> str needs { std.sys.Stdio } {
 
 /// Runs the program; returns the exit code (spec §5.8).
 priv fn start(args: Args) -> u8 needs { std.sys.Host } {
-    let painter = Painter.plain()
-    painter.out = colour_enabled(args.color, std.sys.Stdio.is_tty(1))
-    painter.err = colour_enabled(args.color, std.sys.Stdio.is_tty(2))
+    if args.init is .Some(mode) { return run_init(args.rc, mode) }
+    if args.dump_theme is .Some(name) {
+        let r = try dump_theme(name)
+        match r {
+            .Ok(text) => {
+                let _ = try std.sys.Stdio.write_out(text)
+                return 0
+            }
+            .Err(e) => {
+                err_line("error: ${e.message}")
+                return 2
+            }
+        }
+    }
+    let warnings: Vec<str> = []
+    let file = read_config(mut warnings)
+    let loaded = try load_theme(args.theme, file.theme, mut warnings)
+    for w in warnings { err_line("warning: $w") }
+    let theme = match loaded {
+        .Ok(t) => t
+        .Err(e) => {
+            err_line("error: ${e.message}")
+            return 2
+        }
+    }
+    let painter = Painter {
+        out: colour_enabled(args.color, std.sys.Stdio.is_tty(1)),
+        err: colour_enabled(args.color, std.sys.Stdio.is_tty(2)),
+        theme,
+    }
     // Inputs are shown by default only in the REPL (spec §5.6).
     let repl = args.expression.is_empty() && args.file.is_none() && std.sys.Stdio.is_tty(0)
+    // On the REPL's first start, the RC and config files are written from their templates
+    // (spec §5.3). They hold only comments, so nothing changes until the user edits them.
+    if repl {
+        for line in first_start() { err_line(line) }
+    }
     let session = session_new(Config { show_inputs: repl, ..Config.defaults() }, entropy_seed())
     // Settings given as options apply to the RC file too, and again after it, so that they win
     // over it. The values were checked when the options were parsed.
@@ -82,7 +114,7 @@ priv fn start(args: Args) -> u8 needs { std.sys.Host } {
             } else {
                 let read = try { std.sys.Fs.read_text(path)? } catch {
                     std.sys.IoError { kind, .. } => {
-                        err_line("error: cannot read $path: ${kind.message()}")
+                        err_line("error: cannot read $path: ${os_error_text(kind)}")
                         return 2
                     }
                     std.Malformed { .. } => {
@@ -107,7 +139,7 @@ priv fn start(args: Args) -> u8 needs { std.sys.Host } {
         let ran = r.run(mut session, text, origin)
         return if ran.ok() { 0 } else { 1 }
     }
-    interactive(mut session, painter)
+    interactive(mut session, file, painter)
 }
 
 /// One-shot mode (spec §5.6): with `echo`, the output of the REPL; otherwise the plain value
@@ -149,7 +181,7 @@ priv fn one_shot(mut session: Session, statement: str, echo: bool, painter: Pain
 }
 
 /// The REPL (spec §5.3), without a line editor: reads lines from stdin.
-priv fn interactive(mut session: Session, painter: Painter) -> u8 needs { std.sys.Host } {
+priv fn interactive(mut session: Session, file: ConfigFile, painter: Painter) -> u8 needs { std.sys.Host } {
     let r = runner_new(.RScript(true), painter)
     let pending = ""
     let buffer = std.bytes.Bytes.new()

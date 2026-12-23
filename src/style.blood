@@ -11,18 +11,220 @@ pub struct Painter {
 pub fn Painter.plain() -> Painter { Painter { out: false, err: false, theme: Theme.empty() } }
 
 /// The output of a successful statement (spec §5.6).
-pub fn Painter.outcome(p: Painter, o: Outcome) -> str { format_outcome(o) }
+pub fn Painter.outcome(p: Painter, o: Outcome) -> str {
+    if !p.out { return format_outcome(o) }
+    let t = p.theme
+    match o {
+        .OValue { echo, value, settings, inputs, .. } => {
+            let out = "[ ${rendered(t, echo, false)} ] => ${t.paint(.PResult, value)}"
+            // The settings of a `with` clause (spec §2.5.3).
+            if !settings.is_empty() {
+                out.push("\n  ${t.paint(.PHint, "with:")} ${rendered(t, settings, false)}")
+            }
+            // The values the statement read (spec §5.6).
+            if !inputs.is_empty() {
+                let list: Vec<str> = []
+                for i in inputs {
+                    let (name, relation, v) = input_parts(i.name, i.value)
+                    list.push("${variable(t, name)} ${t.paint(.POperator, relation)} ${t.paint(.PResult, v)}")
+                }
+                let comma = t.paint(.PPunctuation, ",")
+                out.push("\n  ${t.paint(.PHint, "inputs:")} ${std.text.join(list, "$comma ")}")
+            }
+            out
+        }
+        .ODefined { echo } => "[ ${rendered(t, echo, true)} ]"
+        .OVariables(list) => {
+            if list.is_empty() { return format_outcome(o) }
+            let lines: Vec<str> = []
+            for v in list { lines.push("[ ${variable(t, "$$${v.name}")} => ${t.paint(.PResult, v.value)} ]") }
+            std.text.join(lines, "\n")
+        }
+        .OFunctions(list) => {
+            if list.is_empty() { return format_outcome(o) }
+            let lines: Vec<str> = []
+            for e in list { lines.push("[ ${rendered(t, e, true)} ]") }
+            std.text.join(lines, "\n")
+        }
+        _ => format_outcome(o)
+    }
+}
 
-/// `:help` and `:examples`.
-pub fn Painter.help(p: Painter, h: Help) -> str { std.text.join(h.lines(), "\n") }
+/// `:help`, with the input of each row coloured as it is while typing, and the values of the
+/// examples in the result style.
+pub fn Painter.help(p: Painter, h: Help) -> str {
+    if !p.out { return std.text.join(h.lines(), "\n") }
+    let t = p.theme
+    let lines: Vec<str> = []
+    if !h.intro.is_empty() { lines.push(h.intro.clone()) }
+    for section in h.sections {
+        if !lines.is_empty() { lines.push("") }
+        lines.push(t.paint(.PHeading, "${section.title}:"))
+        let width = section.column_width()
+        for row in section.rows {
+            let line = "  ${paint_input(t, row.input, .None)}"
+            if !row.text.is_empty() {
+                line.push(std.text.repeat(" ", row.padding(width)))
+                if row.kind == .Example {
+                    line.push("=> ")
+                    line.push(t.paint(.PResult, row.text))
+                } else {
+                    line.push(row.text)
+                }
+            }
+            lines.push(line)
+        }
+    }
+    if !h.outro.is_empty() {
+        lines.push("")
+        lines.push(h.outro.clone())
+    }
+    std.text.join(lines, "\n")
+}
 
-/// The output of a command after the command (spec §5.6).
-pub fn Painter.command(p: Painter, statement: str, output: str) -> str { format_command(statement, output) }
+/// The output of a command after the command (spec §5.6), as `format_command`, with the
+/// command in colour.
+pub fn Painter.command(p: Painter, statement: str, output: str) -> str {
+    let plain = format_command(statement, output)
+    if !p.out { return plain }
+    let command = command_text(statement)
+    // The plain text starts with `[ <command> ]`; colour that command.
+    let rest = plain[2 + command.len()..].clone()
+    "[ ${p.theme.paint(.PCommand, command)}$rest"
+}
 
 /// Only the value of an expression or assignment, for one-shot and script mode.
-pub fn Painter.value(p: Painter, value: str) -> str { value.clone() }
+pub fn Painter.value(p: Painter, value: str) -> str {
+    if p.out { p.theme.paint(.PResult, value) } else { value.clone() }
+}
 
 /// A diagnostic (spec §6.3), with `prefix` (`FILE:LINE: `) before `error:`.
 pub fn Painter.diagnostic(p: Painter, d: Diagnostic, source: str, prefix: str) -> str {
-    "$prefix${format_diagnostic(d, source)}"
+    let text = format_diagnostic(d, source)
+    if !p.err { return "$prefix$text" }
+    let t = p.theme
+    let lines = text.split("\n")
+    let out = ""
+    if lines.is_empty() { return out }
+    let first = lines[0].clone()
+    let rest = if first.starts_with("error") { first[5..].clone() } else { first.clone() }
+    out.push(prefix)
+    out.push(t.paint(.PError, "error"))
+    out.push(rest)
+    // After the message, lines come in pairs: a source line, then its carets. A count of
+    // omitted calls and the hints can follow.
+    let caret_next = false
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1
+        out.push("\n")
+        if line.starts_with("  hint:") {
+            out.push("  ")
+            out.push(t.paint(.PHint, "hint"))
+            out.push(":")
+            out.push(line[7..].clone())
+        } else if line.starts_with("  … ") && line.ends_with(" more calls …") {
+            out.push(line)
+        } else if caret_next {
+            let n = leading_spaces(line)
+            out.push(line[0..n].clone())
+            out.push(t.paint(.PCaret, line[n..].clone()))
+            caret_next = false
+        } else {
+            out.push(line)
+            caret_next = true
+        }
+    }
+    out
+}
+
+priv fn leading_spaces(s: str) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == 0x20 { n += 1 }
+    n
+}
+
+/// An input value's parts: `$r`, `=` and `2`, or `_`, `≈` and `0.3333333333`.
+pub fn input_parts(name: str, value: str) -> (str, str, str) {
+    if value.starts_with("≈ ") { return (name.clone(), "≈", value[4..].clone()) }
+    (name.clone(), "=", value.clone())
+}
+
+/// `$name`: the sigil and the name in their own styles.
+priv fn variable(t: Theme, text: str) -> str {
+    if text.starts_with("$") { return "${t.paint(.PVariableSigil, "$$")}${t.paint(.PVariable, text[1..].clone())}" }
+    t.paint(.PVariable, text)
+}
+
+/// An echo with a style for each role. In a definition, the first ` = ` has its own style.
+priv fn rendered(t: Theme, r: Rendered, definition: bool) -> str {
+    let out = ""
+    let equals_done = !definition
+    for segment in r.segments {
+        let text = segment.text.clone()
+        let styled = match segment.role {
+            .Operator => {
+                if !equals_done && std.text.trim(text) == "=" {
+                    equals_done = true
+                    t.paint(.PDefinition, text)
+                } else {
+                    t.paint(.POperator, text)
+                }
+            }
+            .Function => {
+                if text.starts_with("#") {
+                    "${t.paint(.PUserFunctionSigil, "#")}${t.paint(.PUserFunction, text[1..].clone())}"
+                } else {
+                    t.paint(.PFunction, text)
+                }
+            }
+            .Variable => variable(t, text)
+            .Number => t.paint(.PNumber, text)
+            .Constant => t.paint(.PConstant, text)
+            .UnitRole => t.paint(.PUnit, text)
+            .Keyword => t.paint(.PKeyword, text)
+            .Paren => t.paint(.PParen, text)
+            // Spaces are not styled, so that an underline or background stays on the text.
+            .Punctuation => if std.text.trim(text).is_empty() { text } else { t.paint(.PPunctuation, text) }
+        }
+        out.push(styled)
+    }
+    out
+}
+
+/// Input in the colours of the theme, as it is shown while typing (spec §5.3). `pair` is a
+/// bracket pair, as character positions, to show in the `bracket_match` style.
+pub fn paint_input(t: Theme, line: str, pair: Option<(u64, u64)>) -> str {
+    let cs = chars_of(line)
+    let out = ""
+    let done: u64 = 0
+    for piece in highlight(line) {
+        out.push(text_of(cs, done, piece.start))
+        let matched = if pair is .Some(pr) { pr.0 == piece.start || pr.1 == piece.start } else { false }
+        let part: Part = if matched { .PBracketMatch } else { highlight_part(piece.kind) }
+        out.push(t.paint(part, text_of(cs, piece.start, piece.end)))
+        done = piece.end
+    }
+    out.push(text_of(cs, done, cs.len()))
+    out
+}
+
+priv fn highlight_part(kind: Highlight) -> Part {
+    match kind {
+        .HNumber => .PNumber
+        .HOperator => .POperator
+        .HFunction => .PFunction
+        .HUserFunction => .PUserFunction
+        .HUserFunctionSigil => .PUserFunctionSigil
+        .HVariable => .PVariable
+        .HVariableSigil => .PVariableSigil
+        .HConstant => .PConstant
+        .HUnit => .PUnit
+        .HKeyword => .PKeyword
+        .HParen => .PParen
+        .HPunctuation => .PPunctuation
+        .HDefinition => .PDefinition
+        .HCommand => .PCommand
+    }
 }

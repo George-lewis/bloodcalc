@@ -1,0 +1,114 @@
+// Writing the RC file and the config file from their templates (spec §5.1 `--init`, §5.3).
+namespace bloodcalc
+
+pub const RC_TEMPLATE: str = """
+// bloodcalc RC file. These statements run before every session: interactive, script and
+// one-shot. A statement that succeeds prints nothing; an error is reported as rc:LINE: and
+// the next statement runs. Start bloodcalc with --no-rc to skip this file.
+//
+// Examples (remove the // to use them):
+// $$g = 9.80665              // standard gravity
+// #fall $$t = $$g $$t^2 / 2    // distance fallen in $$t seconds
+// :set precision 12
+// :set show_inputs off      // do not list the values a result used
+
+"""
+
+/// What happened to one file.
+@derive(Eq, Show)
+pub enum Written {
+    WCreated
+    /// It exists, and `.Missing` left it alone.
+    WExists
+    /// It already holds the template: nothing was written, and no backup made.
+    WUnchanged
+    /// It was replaced; the old file is at this path.
+    WReplaced(str)
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+/// The folder of `path`, if it names one.
+priv fn parent_of(path: str) -> Option<str> {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 0x2F { return if i == 0 { .None } else { .Some(path[0..i].clone()) } }
+    }
+    .None
+}
+
+/// Writes `template` to `path` as `mode` says, creating its folder if needed.
+pub fn write_template(path: str, template: str, mode: InitMode) -> Written needs { std.sys.Fs } fails { std.sys.IoError } {
+    if exists(path) {
+        if mode == .Missing { return .WExists }
+        let old = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed { .. } => ""
+        }
+        if old == template { return .WUnchanged }
+        // An older backup is replaced: the newest edits are the ones worth keeping.
+        let backup = "$path.bak"
+        let _ = std.sys.Fs.copy_file(path, backup)?
+        std.sys.write_text(path, template)?
+        return .WReplaced(backup)
+    }
+    if parent_of(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text(path, template)?
+    .WCreated
+}
+
+/// The line `--init` prints for one file.
+priv fn init_report(path: str, written: Written) -> str {
+    match written {
+        .WCreated => "created $path"
+        .WExists => "exists $path"
+        .WUnchanged => "unchanged $path"
+        .WReplaced(backup) => "replaced $path (old file: $backup)"
+    }
+}
+
+/// `--init[=overwrite]`: writes both files, one line each on stdout. Returns the exit code: 2
+/// if a file could not be written or has no location, else 0.
+pub fn run_init(rc_option: Option<str>, mode: InitMode) -> u8 needs { std.sys.Host } {
+    let code: u8 = 0
+    let rc: Option<str> = if rc_path(rc_option) is .Some(p) { .Some(p.0.clone()) } else { .None }
+    let files: Vec<(str, Option<str>, str)> = [
+        ("RC file", rc, RC_TEMPLATE),
+        ("config file", config_path(), CONFIG_TEMPLATE),
+    ]
+    for f in files {
+        let what = f.0.clone()
+        let .Some(path) = f.1.clone() else {
+            err_line("error: no location for the $what was found")
+            code = 2
+            continue
+        }
+        let r = try write_template(path, f.2, mode)
+        match r {
+            .Ok(w) => out_line(init_report(path, w))
+            .Err(e) => {
+                err_line("error: cannot write $what $path: ${os_error_text(e.kind)}")
+                code = 2
+            }
+        }
+    }
+    code
+}
+
+/// On the REPL's first start, when the config folder does not exist yet, writes both files at
+/// their default places (spec §5.3). Returns the lines to show. Errors are ignored.
+pub fn first_start() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let lines: Vec<str> = []
+    let dir = config_dir() ?? { return lines }
+    if exists(dir) { return lines }
+    let files: Vec<(str, str, str)> = [
+        ("RC file", "$dir/rc", RC_TEMPLATE),
+        ("config file", "$dir/config.toml", CONFIG_TEMPLATE),
+    ]
+    for f in files {
+        let r = try write_template(f.1, f.2, .Missing)
+        if r is .Ok(.WCreated) { lines.push("created ${f.0} ${f.1}") }
+    }
+    lines
+}

@@ -1,0 +1,86 @@
+// The highlighter, styles, themes and the config file.
+namespace bloodcalc
+
+priv fn shown(line: str) -> Vec<str> {
+    let cs = chars_of(line)
+    let out: Vec<str> = []
+    for p in highlight(line) { out.push("${text_of(cs, p.start, p.end)}:${std.text.show(p.kind).replace("Highlight.", "")}") }
+    out
+}
+
+test "highlight pieces" {
+    let a = shown("2 pi * sqrt($$r) to km")
+    assert std.text.join(a, " ") == "2:HNumber pi:HConstant *:HOperator sqrt:HFunction (:HParen $$:HVariableSigil r:HVariable ):HParen to:HKeyword km:HUnit"
+    let b = shown("#f $$x = $$x == 1")
+    assert std.text.join(b, " ") == "#:HUserFunctionSigil f:HUserFunction $$:HVariableSigil x:HVariable =:HDefinition $$:HVariableSigil x:HVariable ==:HOperator 1:HNumber"
+    // Unfinished lines are coloured too; unknown words and comments are not.
+    let c = shown("π × (1 + zork // note")
+    assert std.text.join(c, " ") == "π:HConstant ×:HOperator (:HParen 1:HNumber +:HOperator"
+    let d = shown("  :set precision 50")
+    assert std.text.join(d, " ") == ":set:HCommand 50:HNumber"
+}
+
+test "matching brackets" {
+    // Just before the cursor first, then under it. Positions are characters.
+    assert matching_bracket("(1 + (2))", 9) == .Some((8, 0))
+    assert matching_bracket("(1 + (2))", 8) == .Some((7, 5))
+    assert matching_bracket("(1 + (2))", 0) == .Some((0, 8))
+    assert matching_bracket("{ (1) }", 1) == .Some((0, 6))
+    assert matching_bracket("(π)", 3) == .Some((2, 0))
+    assert matching_bracket("(1 + 2", 1) == .None
+    assert matching_bracket("1 + 2", 3) == .None
+    assert matching_bracket("1 // (", 6) == .None
+}
+
+test "built-in themes parse and set every part" {
+    for t in built_in_themes() {
+        let (_, warnings) = parse_theme(t.1, Theme.default_theme())?
+        assert warnings.is_empty()
+        let doc = toml.parse(t.1)?
+        let i: u64 = 0
+        while i < 20 {
+            assert doc.get(PART_NAMES[i]) is .Some(_)
+            i += 1
+        }
+        assert t.1.ends_with("\n") && !t.1.ends_with("\n\n")
+    }
+}
+
+test "styles" {
+    assert sgr("bold red")? == "\u{1b}[1;31m"
+    assert sgr("none")? == ""
+    assert sgr("")? == ""
+    assert sgr("bright_cyan on blue")? == "\u{1b}[96;44m"
+    assert sgr("#ff8800")? == "\u{1b}[38;2;255;136;0m"
+    assert sgr("underline 208 on 17")? == "\u{1b}[4;38;5;208;48;5;17m"
+    let bad = try sgr("blurple")
+    match bad {
+        .Err(e) => assert e.message.contains("unknown style `blurple`")
+        .Ok(_) => assert false
+    }
+    assert (try sgr("red on")) is .Err(_)
+    assert (try sgr("256")) is .Err(_)
+}
+
+test "a theme sets only what it names" {
+    let base = Theme.default_theme()
+    let (theme, warnings) = parse_theme("result = \"bold cyan\"\nbogus = \"red\"\nparen = 5\nhint = \"x\"", base)?
+    assert theme.paint(.PResult, "1") == "\u{1b}[1;36m1\u{1b}[0m"
+    assert theme.paint(.PError, "e") == base.paint(.PError, "e")
+    assert theme.paint(.PParen, "(") == base.paint(.PParen, "(")
+    assert std.text.join(warnings, "|") == "unknown part `bogus`|`hint`: unknown style `x`; use bold, dim, italic, underline, a colour such as red or bright_red, #rrggbb, or a number 0-255, and `on` before a background colour|`paren` must be a string, such as \"bold red\""
+    assert (try parse_theme("result = ", base)) is .Err(_)
+}
+
+test "config keys and warnings" {
+    let warnings: Vec<str> = []
+    let config = parse_config("theme = \"mono\"\nprompt = \"> \"\ncolour = 1\ncontinuation_prompt = 3\n", "c", mut warnings)
+    assert config == ConfigFile { theme: .Some("mono"), prompt: .Some("> "), continuation_prompt: .None }
+    assert std.text.join(warnings, "|") == "c: unknown setting `colour`|c: `continuation_prompt` must be a string"
+}
+
+test "templates end with one line break" {
+    assert CONFIG_TEMPLATE.ends_with("❯{reset} \"\n")
+    assert RC_TEMPLATE.ends_with("result used\n")
+    assert RC_TEMPLATE.contains("// $$g = 9.80665")
+}

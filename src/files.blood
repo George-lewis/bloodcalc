@@ -58,9 +58,29 @@ pub fn read_rc(option: Option<str>) -> Option<RcFile> needs { std.sys.Env, std.s
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind, .. } => {
             if kind == .NotFound && !named { return .None }
-            fail FileError { message: "cannot read RC file $path: ${kind.message()}" }
+            fail FileError { message: "cannot read RC file $path: ${os_error_text(kind)}" }
         }
         std.Malformed { .. } => fail FileError { message: "cannot read RC file $path: stream did not contain valid UTF-8" }
     }
     .Some(RcFile { path, text })
+}
+
+/// An I/O error as the reference's messages show it: the OS text and its code, as in
+/// `No such file or directory (os error 2)`. Codes are Linux's.
+pub fn os_error_text(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => 2
+        .Denied => 13
+        .Exists => 17
+        .NotDir => 20
+        .IsDir => 21
+        .Invalid => 22
+        .Other { code } => code
+        .NotEmpty => 39
+        .TimedOut => 110
+        .BrokenPipe => 32
+        .WouldBlock => 11
+        .UnexpectedEof => return "failed to fill whole buffer"
+    }
+    "${kind.message()} (os error $code)"
 }

@@ -1,9 +1,331 @@
 // Colour themes (spec §5.7, §5.10).
+//
+// A theme is a TOML file with one style per part of the output. Themes are found in the
+// `themes` folder next to the config file, then among the built-in themes.
 namespace bloodcalc
 
-/// A style for each part of the output: the escape sequence that starts it, or empty.
+/// A part of the output that has its own style.
+@derive(Copy, Eq, Show)
+pub enum Part {
+    PNumber
+    POperator
+    PFunction
+    PUserFunction
+    PUserFunctionSigil
+    PVariable
+    PVariableSigil
+    PConstant
+    PUnit
+    PKeyword
+    PParen
+    PPunctuation
+    PDefinition
+    PResult
+    PCommand
+    PError
+    PCaret
+    PHint
+    PBracketMatch
+    PHeading
+}
+
+priv const PART_COUNT: u64 = 20
+
+/// Each part's key in a theme file, in the order of `Part`.
+priv const PART_NAMES: [str; 20] = [
+    "number", "operator", "function", "user_function", "user_function_sigil", "variable",
+    "variable_sigil", "constant", "unit", "keyword", "paren", "punctuation", "definition",
+    "result", "command", "error", "caret", "hint", "bracket_match", "heading",
+]
+
+priv const ALL_PARTS: [Part; 20] = [
+    .PNumber, .POperator, .PFunction, .PUserFunction, .PUserFunctionSigil, .PVariable,
+    .PVariableSigil, .PConstant, .PUnit, .PKeyword, .PParen, .PPunctuation, .PDefinition,
+    .PResult, .PCommand, .PError, .PCaret, .PHint, .PBracketMatch, .PHeading,
+]
+
+pub fn part_index(p: Part) -> u64 {
+    let i: u64 = 0
+    while i < PART_COUNT {
+        if ALL_PARTS[i] == p { return i }
+        i += 1
+    }
+    0
+}
+
+/// The part with this key in a theme file, such as `keyword`.
+pub fn part_named(name: str) -> Option<Part> {
+    let i: u64 = 0
+    while i < PART_COUNT {
+        if PART_NAMES[i] == name { return .Some(ALL_PARTS[i]) }
+        i += 1
+    }
+    .None
+}
+
+/// The names of the built-in themes, for messages and help.
+pub fn built_in_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for t in built_in_themes() { names.push(t.0.clone()) }
+    names
+}
+
+pub const RESET: str = "\u{1b}[0m"
+
+/// A style for each part: the escape sequence that starts it, or empty for plain text.
+@derive(Eq, Show)
 pub struct Theme {
     pub styles: Vec<str>
 }
 
-pub fn Theme.empty() -> Theme { Theme { styles: [] } }
+/// No styles at all.
+pub fn Theme.empty() -> Theme {
+    let styles: Vec<str> = []
+    let i: u64 = 0
+    while i < PART_COUNT {
+        styles.push("")
+        i += 1
+    }
+    Theme { styles }
+}
+
+/// The built-in `default` theme.
+pub fn Theme.default_theme() -> Theme {
+    let text = built_in_themes()[0].1.clone()
+    let r = try parse_theme(text, Theme.empty())
+    match r {
+        .Ok(t) => t.0.clone()
+        .Err(_) => Theme.empty()
+    }
+}
+
+/// The escape sequence that starts the style of `part`; empty for plain text.
+pub fn Theme.style(t: Theme, part: Part) -> str { t.styles[part_index(part)].clone() }
+
+/// `text` in the style of `part`.
+pub fn Theme.paint(t: Theme, part: Part, text: str) -> str {
+    let style = t.styles[part_index(part)].clone()
+    if text.is_empty() || style.is_empty() { return text.clone() }
+    "$style$text$RESET"
+}
+
+pub struct ThemeError {
+    pub message: str
+}
+
+/// The words of `s`, split at ASCII spaces, tabs and line breaks.
+pub fn words_of(s: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && is_space_byte(s.byte(i)) { i += 1 }
+        let start = i
+        while i < s.len() && !is_space_byte(s.byte(i)) { i += 1 }
+        if i > start { words.push(s[start..i].clone()) }
+    }
+    words
+}
+
+priv fn is_space_byte(b: u8) -> bool { b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C }
+
+/// Reads a theme file. Parts it does not set keep their style in `base`. Returns the theme and
+/// a warning for each key or style that was not understood; a file that is not TOML is an
+/// error.
+pub fn parse_theme(text: str, base: Theme) -> (Theme, Vec<str>) fails { ThemeError } {
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, msg, .. } => fail ThemeError { message: "line $line: $msg" }
+    }
+    let theme = Theme { styles: base.styles.clone() }
+    let warnings: Vec<str> = []
+    let .Table { entries } = doc else { return (theme, warnings) }
+    // Keys in sorted order, as the reference's table gives them.
+    let keys: Vec<str> = []
+    for e in entries { keys.push(e.key.clone()) }
+    keys.sort()
+    for key in keys {
+        let found: Option<toml.Value> = .None
+        for e in entries {
+            if e.key == key { found = .Some(e.value.clone()) }
+        }
+        let .Some(v) = found else { continue }
+        let .Some(part) = part_named(key) else {
+            warnings.push("unknown part `$key`")
+            continue
+        }
+        let .Str { v: style } = v else {
+            warnings.push("`$key` must be a string, such as \"bold red\"")
+            continue
+        }
+        let r = try sgr(style)
+        match r {
+            .Ok(sequence) => theme.styles[part_index(part)] = sequence.clone()
+            .Err(e) => warnings.push("`$key`: ${e.message}")
+        }
+    }
+    (theme, warnings)
+}
+
+/// The escape sequence for a style such as `bold red`, `#ff8800 on black`, `208` or `none`.
+pub fn sgr(style: str) -> str fails { ThemeError } {
+    let codes: Vec<str> = []
+    let words = words_of(style)
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if word == "none" { continue }
+        if word == "bold" { codes.push("1"); continue }
+        if word == "dim" { codes.push("2"); continue }
+        if word == "italic" { codes.push("3"); continue }
+        if word == "underline" { codes.push("4"); continue }
+        if word == "on" {
+            if i >= words.len() { fail ThemeError { message: "`on` needs a colour after it" } }
+            codes.push(colour_code(words[i], true)?)
+            i += 1
+            continue
+        }
+        codes.push(colour_code(word, false)?)
+    }
+    if codes.is_empty() { "" } else { "\u{1b}[${std.text.join(codes, ";")}m" }
+}
+
+priv const COLOURS: [str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+
+priv fn colour_index(name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < 8 {
+        if COLOURS[i] == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn hex_digit(c: u8) -> Option<u64> {
+    if c >= 0x30 && c <= 0x39 { return .Some((c - 0x30).to_u64()) }
+    if c >= 0x61 && c <= 0x66 { return .Some((c - 0x61 + 10).to_u64()) }
+    if c >= 0x41 && c <= 0x46 { return .Some((c - 0x41 + 10).to_u64()) }
+    .None
+}
+
+/// A colour name (`red`, `bright_red`), `#rrggbb` or a 256-colour number, as a foreground or
+/// background code.
+priv fn colour_code(word: str, background: bool) -> str fails { ThemeError } {
+    let base: u64 = if background { 40 } else { 30 }
+    let extended: u64 = if background { 48 } else { 38 }
+    if colour_index(word) is .Some(i) { return "${base + i}" }
+    if word.starts_with("bright_") {
+        if colour_index(word[7..].clone()) is .Some(i) { return "${base + 60 + i}" }
+    }
+    if word.starts_with("#") && word.len() == 7 {
+        let rgb: u64 = 0
+        let ok = true
+        let j: u64 = 1
+        while j < 7 {
+            match hex_digit(word.byte(j)) {
+                .Some(d) => rgb = rgb * 16 + d
+                .None => ok = false
+            }
+            j += 1
+        }
+        if ok { return "$extended;2;${rgb >> 16};${(rgb >> 8) & 0xff};${rgb & 0xff}" }
+    }
+    let digits = if word.starts_with("+") { word[1..].clone() } else { word.clone() }
+    if !digits.is_empty() && digits.len() <= 3 && all_digits(digits) {
+        let n: u64 = 0
+        let j: u64 = 0
+        while j < digits.len() {
+            n = n * 10 + (digits.byte(j) - 0x30).to_u64()
+            j += 1
+        }
+        if n <= 255 { return "$extended;5;$n" }
+    }
+    fail ThemeError { message: "unknown style `$word`; use bold, dim, italic, underline, a colour such as red or bright_red, #rrggbb, or a number 0-255, and `on` before a background colour" }
+}
+
+pub fn themes_dir() -> Option<str> needs { std.sys.Env } {
+    let d = config_dir() ?? { return .None }
+    .Some("$d/themes")
+}
+
+/// Where a theme comes from: a file, or a built-in theme's text.
+priv enum ThemeSource {
+    TFile(str)
+    TBuiltIn(str)
+}
+
+/// Finds a theme by name: a path if it contains `/` or ends with `.toml`, otherwise
+/// `themes/NAME.toml` in the config folder, then a built-in theme.
+priv fn find_theme(name: str) -> Option<ThemeSource> needs { std.sys.Env, std.sys.Fs } {
+    if name.contains("/") || name.contains("\\") || name.ends_with(".toml") { return .Some(.TFile(name.clone())) }
+    if themes_dir() is .Some(dir) {
+        let path = "$dir/$name.toml"
+        let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+        if exists { return .Some(.TFile(path)) }
+    }
+    for t in built_in_themes() {
+        if t.0 == name { return .Some(.TBuiltIn(t.1.clone())) }
+    }
+    .None
+}
+
+/// The text of a theme, and the name to use in messages.
+priv fn read_theme(name: str) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { ThemeError } {
+    let source = find_theme(name)
+    match source {
+        .Some(.TFile(path)) => {
+            let text = try { std.sys.Fs.read_text(path)? } catch {
+                std.sys.IoError { kind, .. } => fail ThemeError { message: "cannot read theme $path: ${os_error_text(kind)}" }
+                std.Malformed { .. } => fail ThemeError { message: "cannot read theme $path: stream did not contain valid UTF-8" }
+            }
+            (text, path.clone())
+        }
+        .Some(.TBuiltIn(text)) => (text.clone(), "theme $name")
+        .None => {
+            let dir = themes_dir() ?? "the themes folder"
+            fail ThemeError { message: "unknown theme `$name`; the built-in themes are ${std.text.join(built_in_names(), ", ")}, and your own go in $dir" }
+        }
+    }
+}
+
+/// Reads and parses the theme `name` over `base`, with its warnings.
+priv fn open_theme(name: str, base: Theme) -> (Theme, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { ThemeError } {
+    let (text, label) = read_theme(name)?
+    let r = try parse_theme(text, base)
+    match r {
+        .Ok(pair) => {
+            let warnings: Vec<str> = []
+            for w in pair.1 { warnings.push("$label: $w") }
+            (pair.0.clone(), warnings)
+        }
+        .Err(e) => fail ThemeError { message: "$label: ${e.message}" }
+    }
+}
+
+/// The theme to use (spec §5.10): `--theme`, else `configured` (the config file's `theme`), else
+/// `default`. Problems with the configured theme are warnings, added to `warnings`; a `--theme`
+/// that cannot be used is an error (exit code 2).
+pub fn load_theme(option: Option<str>, configured: Option<str>, mut warnings: Vec<str>) -> Theme needs { std.sys.Env, std.sys.Fs } fails { ThemeError } {
+    let default = Theme.default_theme()
+    if option is .Some(name) {
+        let (theme, ws) = open_theme(name, default)?
+        for w in ws { warnings.push(w.clone()) }
+        return theme
+    }
+    let .Some(name) = configured else { return default }
+    let r = try open_theme(name, default)
+    match r {
+        .Ok(pair) => {
+            for w in pair.1 { warnings.push(w.clone()) }
+            pair.0.clone()
+        }
+        .Err(e) => {
+            warnings.push("${e.message}; using the default theme")
+            default
+        }
+    }
+}
+
+/// `--dump-theme`: the text of a theme file.
+pub fn dump_theme(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { ThemeError } {
+    read_theme(name)?.0
+}

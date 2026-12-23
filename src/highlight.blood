@@ -1,0 +1,173 @@
+// Colours for a line as it is typed (spec §5.3). The line is lexed, not parsed, so a line that
+// is not finished is coloured too.
+namespace bloodcalc
+
+/// What a piece of a typed line is. The names follow the parts of a theme (spec §5.10).
+@derive(Copy, Eq, Show)
+pub enum Highlight {
+    HNumber
+    HOperator
+    HFunction
+    HUserFunction
+    HUserFunctionSigil
+    HVariable
+    HVariableSigil
+    HConstant
+    HUnit
+    HKeyword
+    HParen
+    HPunctuation
+    /// The `=` of a function definition.
+    HDefinition
+    /// A command name such as `:set`.
+    HCommand
+}
+
+/// A piece of a line: characters `start..end`.
+@derive(Eq, Show)
+pub struct Piece {
+    pub start: u64
+    pub end: u64
+    pub kind: Highlight
+}
+
+/// The pieces of `line` to colour, as character ranges in order. Text not in a piece (spaces,
+/// comments, unknown words, errors) has no colour.
+pub fn highlight(line: str) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let trimmed = std.text.trim_start(line)
+    if trimmed.starts_with(":") {
+        // A command: its name, then its arguments as ordinary tokens.
+        let cs = chars_of(line)
+        let start = char_len(line) - char_len(trimmed)
+        let end = start
+        while end < cs.len() && !is_ws(cs[end]) { end += 1 }
+        pieces.push(Piece { start, end, kind: .HCommand })
+        for p in token_pieces(text_of(cs, end, cs.len()), false) {
+            pieces.push(Piece { start: p.start + end, end: p.end + end, kind: p.kind })
+        }
+        return pieces
+    }
+    token_pieces(line, trimmed.starts_with("#"))
+}
+
+/// Pieces by character ranges. `definition`: the first `=` is the `=` of a definition.
+priv fn token_pieces(source: str, definition: bool) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let equals_done = !definition
+    for token in lex(source) {
+        let start = token.span.start
+        let end = token.span.end
+        let kind: Highlight = match token.kind {
+            .Number(_) => .HNumber
+            .Variable(_) => {
+                pieces.push(Piece { start, end: start + 1, kind: .HVariableSigil })
+                pieces.push(Piece { start: start + 1, end, kind: .HVariable })
+                continue
+            }
+            .Function(_) => {
+                pieces.push(Piece { start, end: start + 1, kind: .HUserFunctionSigil })
+                pieces.push(Piece { start: start + 1, end, kind: .HUserFunction })
+                continue
+            }
+            .Previous { .. } => .HVariable
+            .StatementResult(_) => .HVariable
+            .Dollar => .HVariableSigil
+            .Hash => .HUserFunctionSigil
+            .KeywordTok(_) => .HKeyword
+            .Arrow => .HKeyword
+            .Assign => {
+                if !equals_done {
+                    equals_done = true
+                    .HDefinition
+                } else {
+                    .HOperator
+                }
+            }
+            .WordOp(_) => .HOperator
+            .OpTok(_) => .HOperator
+            .Dot => .HOperator
+            .Superscript { .. } => .HOperator
+            .Builtin(_) => .HFunction
+            .Constant(_) => .HConstant
+            .Unit(_) => .HUnit
+            .LParen => .HParen
+            .RParen => .HParen
+            .LBrace => .HParen
+            .RBrace => .HParen
+            .Comma => .HPunctuation
+            .Semicolon => .HPunctuation
+            .Colon => .HPunctuation
+            .Word(_) => continue
+            .Newline => continue
+            .Error(_) => continue
+        }
+        pieces.push(Piece { start, end, kind })
+    }
+    pieces
+}
+
+/// A bracket token: its character position, whether it opens, and its pair: 0 for ( ), 1 for
+/// { }.
+priv struct Bracket {
+    at: u64
+    open: bool
+    pair: u8
+}
+
+/// The character position of the bracket that matches the one just before the cursor, or else
+/// the one under it, as `(bracket, match)`. Only `( )` and `{ }` count, and only as tokens, so a
+/// bracket in a comment is ignored. A bracket without a match gives `.None`.
+pub fn matching_bracket(line: str, cursor: u64) -> Option<(u64, u64)> {
+    let brackets: Vec<Bracket> = []
+    for t in lex(line) {
+        let at = t.span.start
+        match t.kind {
+            .LParen => brackets.push(Bracket { at, open: true, pair: 0 })
+            .RParen => brackets.push(Bracket { at, open: false, pair: 0 })
+            .LBrace => brackets.push(Bracket { at, open: true, pair: 1 })
+            .RBrace => brackets.push(Bracket { at, open: false, pair: 1 })
+            _ => {}
+        }
+    }
+    let index: Option<u64> = .None
+    if cursor > 0 {
+        let i: u64 = 0
+        while i < brackets.len() {
+            if brackets[i].at == cursor - 1 { index = .Some(i) }
+            i += 1
+        }
+    }
+    if index is .None {
+        let i: u64 = 0
+        while i < brackets.len() {
+            if brackets[i].at == cursor { index = .Some(i) }
+            i += 1
+        }
+    }
+    let .Some(k) = index else { return .None }
+    let position = brackets[k].at
+    let open = brackets[k].open
+    let pair = brackets[k].pair
+    let depth: u64 = 0
+    if open {
+        let j = k + 1
+        while j < brackets.len() {
+            let b = brackets[j]
+            if b.pair == pair {
+                if b.open == open { depth += 1 } else if depth == 0 { return .Some((position, b.at)) } else { depth -= 1 }
+            }
+            j += 1
+        }
+    } else {
+        let j = k
+        while j > 0 {
+            j -= 1
+            let b = brackets[j]
+            if b.pair == pair {
+                if b.open == open { depth += 1 } else if depth == 0 { return .Some((position, b.at)) } else { depth -= 1 }
+            }
+        }
+    }
+    .None
+}
