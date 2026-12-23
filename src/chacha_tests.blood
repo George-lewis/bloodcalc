@@ -1,0 +1,11 @@
+namespace bloodcalc
+
+// Reference values from rand_chacha's ChaCha8Rng::seed_from_u64(0).
+test "chacha8 seed 0 stream" {
+    let r = chacha_seeded(0)
+    let a = r.next_u64()
+    let b = r.next_u64()
+    let c: u64 = 0
+    for _ in 0..40u64 { c = r.next_u64() }
+    assert "$a $b $c" == "13080132717333068652 8594738769458413623 7052445134109259189"
+}

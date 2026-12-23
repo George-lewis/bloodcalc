@@ -1,0 +1,82 @@
+// ChaCha8, the random number generator of `randf` and `randi` (spec §3.8, §4.2.5).
+//
+// A seed is expanded to a 256-bit key with PCG32 steps, and the key drives ChaCha with 8 rounds,
+// a 64-bit block counter and stream 0. Words are used in order; a 64-bit draw is two words, low
+// word first. The same seed gives the same numbers on every platform.
+namespace bloodcalc
+
+pub struct ChaCha {
+    key: [u32; 8]
+    counter: u64
+    block: [u32; 16]
+    /// The next unused word of `block`; 16 when it is used up.
+    index: u64
+}
+
+priv const PCG_MUL: u64 = 6364136223846793005
+priv const PCG_INC: u64 = 11634580027462260723
+
+pub fn chacha_seeded(seed: u64) -> ChaCha {
+    let key: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let state = seed
+    for i in 0..8u64 {
+        state = state.wrapping_mul(PCG_MUL).wrapping_add(PCG_INC)
+        let xorshifted = ((((state >> 18) ^ state) >> 27) & 0xffff_ffff).to_u32()
+        let rot = (state >> 59).to_u32()
+        key[i] = xorshifted.rotate_right(rot)
+    }
+    ChaCha { key, counter: 0, block: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], index: 16 }
+}
+
+priv fn quarter(mut s: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    s[a] = s[a].wrapping_add(s[b])
+    s[d] = (s[d] ^ s[a]).rotate_left(16)
+    s[c] = s[c].wrapping_add(s[d])
+    s[b] = (s[b] ^ s[c]).rotate_left(12)
+    s[a] = s[a].wrapping_add(s[b])
+    s[d] = (s[d] ^ s[a]).rotate_left(8)
+    s[c] = s[c].wrapping_add(s[d])
+    s[b] = (s[b] ^ s[c]).rotate_left(7)
+}
+
+priv fn ChaCha.refill(mut r: ChaCha) {
+    let init: [u32; 16] = [
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+        r.key[0], r.key[1], r.key[2], r.key[3], r.key[4], r.key[5], r.key[6], r.key[7],
+        (r.counter & 0xffff_ffff).to_u32(), (r.counter >> 32).to_u32(), 0, 0,
+    ]
+    let s = init
+    for _ in 0..4u64 {
+        quarter(mut s, 0, 4, 8, 12)
+        quarter(mut s, 1, 5, 9, 13)
+        quarter(mut s, 2, 6, 10, 14)
+        quarter(mut s, 3, 7, 11, 15)
+        quarter(mut s, 0, 5, 10, 15)
+        quarter(mut s, 1, 6, 11, 12)
+        quarter(mut s, 2, 7, 8, 13)
+        quarter(mut s, 3, 4, 9, 14)
+    }
+    for i in 0..16u64 { r.block[i] = s[i].wrapping_add(init[i]) }
+    r.counter = r.counter.wrapping_add(1)
+    r.index = 0
+}
+
+pub fn ChaCha.next_u32(mut r: ChaCha) -> u32 {
+    if r.index == 16 { r.refill() }
+    let w = r.block[r.index]
+    r.index += 1
+    w
+}
+
+pub fn ChaCha.next_u64(mut r: ChaCha) -> u64 {
+    let lo = r.next_u32().to_u64()
+    let hi = r.next_u32().to_u64()
+    (hi << 32) | lo
+}
+
+/// A seed from the operating system's entropy.
+pub fn entropy_seed() -> u64 needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(8) ?? []
+    if raw.len() < 8 { return 0 }
+    std.bytes.load_u64_be(raw.view_of(), 0)
+}

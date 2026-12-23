@@ -1,0 +1,169 @@
+// Transcript conformance tests (spec chapter 1).
+//
+// Every fenced block in `spec/*.md` whose first line starts with `> ` is a transcript. A block
+// directly after the line `<!-- not tested -->` is skipped: it needs the terminal program, such
+// as `:load` of a file. Each transcript runs in a new session (default settings, seed 0) and its
+// output must match exactly.
+namespace bloodcalc
+
+/// One statement of a transcript and the output expected for it.
+pub struct Step {
+    pub input: str
+    pub expected: str
+}
+
+pub struct Transcript {
+    /// `<file> §<section> #<n>`: the n-th transcript in that section.
+    pub id: str
+    pub steps: Vec<Step>
+}
+
+/// The spec files, in order. README.md names its sections by heading text.
+pub const SPEC_FILES: [str; 8] = [
+    "01-overview.md", "02-syntax.md", "03-semantics.md", "04-builtins.md", "05-cli.md",
+    "06-diagnostics.md", "07-units.md", "README.md",
+]
+
+priv struct SectionCount {
+    name: str
+    n: u64
+}
+
+priv const NOT_TESTED: str = "<!-- not tested -->"
+
+/// The text after the leading `#`s of a heading line, or `.None` if it is not a heading.
+priv fn heading_rest(line: str) -> Option<str> {
+    let rest = trim_start_byte(line, 0x23)
+    if rest.len() == line.len() || !rest.starts_with(" ") { return .None }
+    .Some(rest.clone())
+}
+
+/// The section number of a heading line, such as `3.2.1` for `### 3.2.1 Result format`.
+priv fn heading_number(line: str) -> Option<str> {
+    let rest = heading_rest(line) ?? { return .None }
+    let words = std.text.split_whitespace(rest)
+    if words.is_empty() { return .None }
+    let number = trim_end_byte(words[0], 0x2E)
+    if number.is_empty() { return .None }
+    for c in chars_of(number) {
+        if !is_digit(c) && c != 0x2E { return .None }
+    }
+    .Some(number.clone())
+}
+
+/// The heading text in quotes, such as `"Complex numbers"`.
+priv fn heading_text(line: str) -> Option<str> {
+    let rest = heading_rest(line) ?? { return .None }
+    .Some("\"${std.text.trim(rest)}\"")
+}
+
+pub fn parse_steps(lines: Vec<str>) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    let in_input = false
+    for line in lines {
+        if line.starts_with("> ") {
+            steps.push(Step { input: line[2..].clone(), expected: "" })
+            in_input = true
+            continue
+        }
+        if steps.is_empty() { continue }
+        let last = steps.len() - 1
+        if in_input && line.starts_with("... ") {
+            // A continuation line of a block (spec §2.1, §5.3).
+            steps[last].input.push("\n${line[4..].clone()}")
+            continue
+        }
+        in_input = false
+        if !steps[last].expected.is_empty() { steps[last].expected.push("\n") }
+        steps[last].expected.push(line)
+    }
+    steps
+}
+
+/// The transcripts of one Markdown file, each named by the section it is in.
+pub fn extract(file_name: str, markdown: str, numbered: bool) -> Vec<Transcript> {
+    let out: Vec<Transcript> = []
+    let section = "0"
+    let counts: Vec<SectionCount> = []
+    let block: Vec<str> = []
+    let in_block = false
+    let skip = false
+    let previous = ""
+    for line in std.text.lines(markdown) {
+        if std.text.trim_start(line).starts_with("```") {
+            if !in_block {
+                skip = std.text.trim(previous) == NOT_TESTED
+                block = []
+                in_block = true
+            } else {
+                in_block = false
+                if !skip && !block.is_empty() && block[0].starts_with("> ") {
+                    let n: u64 = 1
+                    let found = false
+                    for i in 0..counts.len() {
+                        if counts[i].name == section {
+                            n = counts[i].n + 1
+                            counts[i].n = n
+                            found = true
+                        }
+                    }
+                    if !found { counts.push(SectionCount { name: section.clone(), n: 1 }) }
+                    out.push(Transcript { id: "$file_name §$section #$n", steps: parse_steps(block) })
+                }
+            }
+            continue
+        }
+        if in_block {
+            block.push(line.clone())
+            continue
+        }
+        let heading = if numbered { heading_number(line) } else { heading_text(line) }
+        if heading is .Some(h) { section = h }
+        previous = line.clone()
+    }
+    out
+}
+
+/// The output for one statement: stdout, then the note that the program prints on stderr
+/// (spec §6.4).
+pub fn transcript_output(mut s: Session, input: str) -> str {
+    let r = try s.execute(input)
+    match r {
+        .Ok(o) => {
+            match o {
+                // A command is shown before its output, as in the REPL (spec §5.6).
+                .OMessage(text) => format_command(input, text)
+                // The session passes other commands to the program; one it does not know is
+                // an unknown command (spec §3.9).
+                .OCommand { name, name_span, .. } => format_diagnostic(unknown_command(name, name_span, []), input)
+                _ => {
+                    let text = format_outcome(o)
+                    if format_note(o) is .Some(note) { "$text\n$note" } else { text }
+                }
+            }
+        }
+        .Err(d) => format_diagnostic(d, input)
+    }
+}
+
+/// Runs a transcript. Returns `.None` if it passes, or a description of the first difference.
+pub fn run_transcript(t: Transcript) -> Option<str> {
+    let config = Config { seeded: true, seed: 0, ..Config.defaults() }
+    let s = session_new(config, 0)
+    for step in t.steps {
+        let actual = transcript_output(mut s, step.input)
+        if actual != step.expected {
+            return .Some("> ${step.input}\n--- expected\n${step.expected}\n--- actual\n$actual")
+        }
+    }
+    .None
+}
+
+pub fn all_transcripts(dir: str) -> Vec<Transcript> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Transcript> = []
+    for f in SPEC_FILES {
+        let text = std.sys.Fs.read_text("$dir/$f")?
+        for t in extract(f, text, f != "README.md") { out.push(t.clone()) }
+    }
+    out
+}

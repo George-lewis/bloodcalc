@@ -1,0 +1,376 @@
+// The calculator session (spec §3.3–§3.9): variables, functions, settings and the random number
+// generator. Each statement is parsed, compiled and run. The session changes only after the
+// statement has succeeded, so a failed statement leaves it as it was (spec §3.3).
+namespace bloodcalc
+
+pub struct NameValue {
+    pub name: str
+    pub value: str
+}
+
+/// The result of a successful statement (spec §5.6).
+pub enum Outcome {
+    /// An empty statement (spec §2.1): nothing is printed.
+    OEmpty
+    /// An expression or a variable assignment: the echo, the value in the result format
+    /// (spec §3.2.1), the plain value for programs (spec §5.6), a note if the value was decided
+    /// approximately (spec §6.4), the settings of a `with` clause that made a difference
+    /// (spec §2.5.3), and with `show_inputs` the values read from the session (spec §5.6).
+    OValue { echo: Rendered, value: str, plain: str, note: Option<str>, settings: Rendered, inputs: Vec<NameValue> }
+    /// A function definition: its echo.
+    ODefined { echo: Rendered }
+    /// The variable list (`$`, `:vars`): names without `$`, and values, sorted by name.
+    OVariables(Vec<NameValue>)
+    /// The function list (`#`, `:funcs`): the echo of each definition, sorted by name.
+    OFunctions(Vec<Rendered>)
+    /// Command output, such as `precision = 4` (spec §3.9).
+    OMessage(str)
+    /// A command for the program around the session, such as `:quit` or `:load FILE`
+    /// (spec §3.9). A program that does not know the name reports `unknown_command`.
+    OCommand { name: str, name_span: Span, argument: str, argument_span: Span }
+}
+
+/// Facts about a session, for a prompt (spec §5.10).
+pub struct Summary {
+    /// `$ans` as a plain value in at most the width asked for; `.None` if there is no `$ans`.
+    pub ans: Option<str>
+    /// The number of variables, not counting `$ans`.
+    pub variables: u64
+    pub functions: u64
+}
+
+pub struct Session {
+    pub config: Config
+    env: Env
+    rng: ChaCha
+    /// The number of the next non-empty statement, from 1 (spec §3.5).
+    pub next_statement: u64
+    /// The number of the last `:reset`, which forgot the results before it.
+    cleared: u64
+    uc: UnitCtx
+}
+
+/// A new session. `entropy` seeds the random number generator when the configuration has no
+/// seed (spec §3.8).
+pub fn session_new(config: Config, entropy: u64) -> Session {
+    let seed = if config.seeded { config.seed } else { entropy }
+    let style = Style { precision: 10, fraction: false, power: false, polar: .Off }
+    let s = Session {
+        config
+        env: Env.empty()
+        rng: chacha_seeded(seed)
+        next_statement: 1
+        cleared: 0
+        uc: UnitCtx { ctx: Ctx.defaults(), style, mode: .Written, base: 10 }
+    }
+    s.sync()
+    s
+}
+
+/// Copies the settings into the context of the number engine.
+priv fn Session.sync(mut s: Session) {
+    let c = s.config
+    s.uc.ctx.exact_bits = c.exact_bits
+    s.uc.ctx.compare_digits = c.compare_digits.to_u32()
+    s.uc.ctx.strict = c.compare == .Strict
+    s.uc.ctx.complex = c.complex
+    s.uc.style = Style { precision: c.precision.to_u32(), fraction: c.display == .Fraction, power: c.exponent == .Power, polar: c.polar }
+    s.uc.mode = c.units
+    s.uc.base = c.base.to_u32()
+}
+
+/// The value of setting `name` as `:set` lists it (spec §3.9).
+pub fn setting_value(c: Config, name: str) -> str {
+    if name == "seed" && !c.seeded { return "random" }
+    c.setting(name).value()
+}
+
+/// The value in the result format with its units, and the note for an approximately decided
+/// value (spec §3.2.1, §6.4, §7.5.3).
+priv fn Session.show(mut s: Session, value: Quantity, at: Span) -> (ShownValue, Option<str>) fails { Diagnostic } {
+    let shown = try show_quantity(value, mut s.uc)
+    match shown {
+        .Ok(v) => {
+            let note: Option<str> = if value.value.marked || v.marked { .Some("decided by comparing ${s.config.compare_digits} digits") } else { .None }
+            (v, note)
+        }
+        .Err(e) => fail number_diagnostic(e, at)
+    }
+}
+
+/// Runs one statement. The statement may hold newlines if it contains a block (spec §2.1).
+/// Every statement but an empty one gets the next number, whether it succeeds or not (spec §3.5).
+pub fn Session.execute(mut s: Session, statement: str) -> Outcome fails { Diagnostic } {
+    s.sync()
+    let r = try s.execute_numbered(statement)
+    let empty = match r {
+        .Ok(o) => o is .OEmpty
+        .Err(_) => false
+    }
+    if !empty { s.next_statement += 1 }
+    match r {
+        .Ok(o) => o
+        .Err(d) => fail d
+    }
+}
+
+priv fn Session.execute_numbered(mut s: Session, statement: str) -> Outcome fails { Diagnostic } {
+    let number = s.next_statement
+    let stmt = parse(statement)?
+    let echo = render_statement(stmt) ?? Rendered.empty()
+    s.statement(stmt, echo, statement, number)?
+}
+
+/// The body is only a name, such as `$r` or `(_2)`: its value is the result, so no inputs are
+/// shown.
+priv fn is_one_name(body: Body) -> bool {
+    if !body.bindings.is_empty() { return false }
+    one_name(body.result)
+}
+
+priv fn one_name(e: Expr) -> bool {
+    match e.kind {
+        .Group(inner) => one_name(inner.view())
+        .Variable(_) | .Previous { .. } | .StatementResult(_) => true
+        _ => false
+    }
+}
+
+priv fn Session.statement(mut s: Session, stmt: Stmt, echo: Rendered, statement: str, number: u64) -> Outcome fails { Diagnostic } {
+    let whole = span(0, char_len(statement))
+    match stmt {
+        .Empty => .OEmpty
+        .With { stmt: inner, settings } => s.with_clause(inner.view(), settings, echo, statement, number)?
+        .CommandStmt(command) => s.command(command)?
+        .ListVars => s.list_vars()?
+        .ListFuncs => s.list_funcs()
+        .ExprStmt(body) => s.evaluate(.None, body, echo, statement, number, whole)?
+        .Assign { name, body, .. } => s.evaluate(.Some(name.clone()), body, echo, statement, number, whole)?
+        .Define { name, params, body, .. } => {
+            let names: Vec<str> = []
+            for p in params { names.push(p.name.clone()) }
+            let source = text_of(chars_of(statement), body.span.start, body.span.end)
+            let code = compile_body(body, names, body.span.start)
+            s.env.set_func(Function { name: name.clone(), params: names, code, source, echo: echo.clone() })
+            .ODefined { echo: echo.clone() }
+        }
+    }
+}
+
+/// An expression statement, or an assignment to `name`.
+priv fn Session.evaluate(mut s: Session, name: Option<str>, body: Body, echo: Rendered, statement: str, number: u64, whole: Span) -> Outcome fails { Diagnostic } {
+    let code = compile_body(body, [], 0)
+    let info = RunInfo { max_depth: s.config.max_depth, statement: s.next_statement, cleared: s.cleared, show_inputs: s.config.show_inputs }
+    let (value, read) = vm_run(s.env, mut s.uc, mut s.rng, code, statement, info)?
+    let inputs: Vec<NameValue> = []
+    if !is_one_name(body) {
+        for i in read { inputs.push(NameValue { name: i.name.clone(), value: s.brief_input(i.value) }) }
+    }
+    let (shown, note) = s.show(value, whole)?
+    if name is .Some(n) { s.env.set_var(n, value) }
+    s.env.set_ans(number, value)
+    .OValue { echo: echo.clone(), value: shown.text.clone(), plain: shown.plain.clone(), note, settings: Rendered.empty(), inputs }
+}
+
+/// The most display columns an input value takes (spec §5.6).
+priv const INPUT_WIDTH: u64 = 12
+
+/// A value in at most `INPUT_WIDTH` columns, or a little more for `≈ ` (spec §5.6): its result
+/// text if it fits, else its exact form (`2√2`), else fewer digits.
+priv fn Session.brief_input(mut s: Session, q: Quantity) -> str {
+    let r = try show_quantity(q, mut s.uc)
+    let .Ok(shown) = r else { return "…" }
+    let text = shown.text
+    if text_width(text) <= INPUT_WIDTH + 2 { return text }
+    if (try std.text.split_once(text, " ≈ ")) is .Ok(pair) {
+        if text_width(pair.before) <= INPUT_WIDTH { return pair.before.clone() }
+    }
+    let short = show_within(q, mut s.uc, INPUT_WIDTH) ?? "…"
+    if text.contains("≈") { "≈ $short" } else { short }
+}
+
+/// A statement with settings for it alone (spec §2.5.3). The settings hold for this statement
+/// alone, even if it fails.
+priv fn Session.with_clause(mut s: Session, inner: Stmt, settings: Vec<Setting>, echo: Rendered, statement: str, number: u64) -> Outcome fails { Diagnostic } {
+    let saved = s.config
+    // If a name is given twice, the last value holds.
+    let last: Vec<Setting> = []
+    for setting in settings {
+        let kept: Vec<Setting> = []
+        for l in last {
+            if l.name() != setting.name() { kept.push(l) }
+        }
+        kept.push(setting)
+        last = kept
+    }
+    for setting in last { let _ = s.apply(setting) }
+    // Only settings that differ from the session's can make a difference.
+    let changed: Vec<Setting> = []
+    for setting in last {
+        if setting_value(s.config, setting.name()) != setting_value(saved, setting.name()) { changed.push(setting) }
+    }
+    s.uc.ctx.watch = watch_for(changed, saved)
+    s.uc.ctx.used = Used.nothing()
+    let result = try s.statement(inner, echo, statement, number)
+    let used = s.uc.ctx.used
+    s.uc.ctx.watch = Watch.nothing()
+    let out: Result<Outcome, Diagnostic> = match result {
+        .Ok(o) => {
+            match o {
+                .OValue { echo: e, value, plain, note, inputs, .. } => {
+                    let kept = s.effective(changed, saved, used, value, note)
+                    .Ok(Outcome.OValue { echo: e.clone(), value: value.clone(), plain: plain.clone(), note: note.clone(), settings: render_settings(kept), inputs: inputs.clone() })
+                }
+                _ => .Ok(o.clone())
+            }
+        }
+        .Err(d) => .Err(d.clone())
+    }
+    s.config = saved
+    s.sync()
+    match out {
+        .Ok(o) => o
+        .Err(d) => fail d
+    }
+}
+
+/// The computation settings of a `with` clause to watch (spec §2.5.3): those in `changed`, with
+/// the session's values from `saved`.
+priv fn watch_for(changed: Vec<Setting>, saved: Config) -> Watch {
+    let w = Watch.nothing()
+    for setting in changed {
+        match setting {
+            .Complex(_) => w.complex = true
+            .CompareSet(_) => w.compare = true
+            .CompareDigits(_) => w.compare_digits = .Some(saved.compare_digits.to_u32())
+            .ExactBits(_) => w.exact_bits = .Some(saved.exact_bits)
+            .MaxDepth(_) => w.max_depth = .Some(saved.max_depth.to_u32())
+            _ => {}
+        }
+    }
+    w
+}
+
+/// The settings of a `with` clause that made a difference to its result (spec §2.5.3).
+/// `changed` are those whose value differs from the session's, `saved` holds the session's
+/// settings, `used` says which computation settings decided something, and `value` and `note`
+/// are the result text. The clause's settings are in effect.
+priv fn Session.effective(mut s: Session, changed: Vec<Setting>, saved: Config, used: Used, value: str, note: Option<str>) -> Vec<Setting> {
+    let with = s.config
+    let kept: Vec<Setting> = []
+    for setting in changed {
+        let effective = match setting {
+            .Complex(_) => used.complex
+            .CompareSet(_) => used.compare
+            .CompareDigits(_) => used.compare_digits
+            .ExactBits(_) => used.exact_bits
+            .MaxDepth(_) => used.max_depth
+            // A display setting: show the result with the session's value instead.
+            _ => {
+                match s.env.var_index("ans") {
+                    .None => true
+                    .Some(i) => {
+                        let ans = s.env.vars[i].value.clone()
+                        s.config = with.with(saved.setting(setting.name()))
+                        s.sync()
+                        let again = try s.show(ans, span(0, 0))
+                        s.config = with
+                        s.sync()
+                        match again {
+                            .Ok(pair) => pair.0.text != value || pair.1 != note
+                            .Err(_) => false
+                        }
+                    }
+                }
+            }
+        }
+        if effective { kept.push(setting) }
+    }
+    kept
+}
+
+priv fn Session.list_vars(mut s: Session) -> Outcome fails { Diagnostic } {
+    let list: Vec<NameValue> = []
+    for i in 0..s.env.vars.len() {
+        let v = s.env.vars[i].value.clone()
+        let text = s.show(v, span(0, 0))?.0.text
+        list.push(NameValue { name: s.env.vars[i].name.clone(), value: text })
+    }
+    .OVariables(list)
+}
+
+priv fn Session.list_funcs(s: Session) -> Outcome {
+    let list: Vec<Rendered> = []
+    for f in s.env.funcs { list.push(f.echo.clone()) }
+    .OFunctions(list)
+}
+
+priv fn Session.command(mut s: Session, command: Command) -> Outcome fails { Diagnostic } {
+    match command {
+        .Other { name, name_span, argument, argument_span } => .OCommand { name: name.clone(), name_span, argument: argument.clone(), argument_span }
+        .Vars => s.list_vars()?
+        .Funcs => s.list_funcs()
+        .Reset => {
+            s.env = Env.empty()
+            s.cleared = s.next_statement
+            .OMessage("Reset")
+        }
+        .Unset(names) => {
+            // Every name must exist; otherwise nothing is removed (spec §3.9).
+            for n in names {
+                match n.name {
+                    .VariableName(v) => if s.env.var_index(v).is_none() { fail diag(.UnknownVariable, "unknown variable `$$$v`", n.span) }
+                    .FunctionName(f) => if s.env.func_index(f).is_none() { fail diag(.UnknownFunction, "unknown function `#$f`", n.span) }
+                }
+            }
+            let removed: Vec<str> = []
+            for n in names {
+                match n.name {
+                    .VariableName(v) => {
+                        if s.env.var_index(v) is .Some(i) { let _ = try s.env.vars.remove(i) }
+                        removed.push("$$$v")
+                    }
+                    .FunctionName(f) => {
+                        if s.env.func_index(f) is .Some(i) { let _ = try s.env.funcs.remove(i) }
+                        removed.push("#$f")
+                    }
+                }
+            }
+            .OMessage("Removed ${std.text.join(removed, ", ")}")
+        }
+        .ShowSettings => {
+            let lines: Vec<str> = []
+            for name in SETTING_NAMES { lines.push(s.setting_line(name)) }
+            .OMessage(std.text.join(lines, "\n"))
+        }
+        .Set(setting) => {
+            let name = s.apply(setting)
+            .OMessage(s.setting_line(name))
+        }
+    }
+}
+
+/// Applies a setting and returns its name.
+priv fn Session.apply(mut s: Session, setting: Setting) -> str {
+    s.config = s.config.with(setting)
+    if setting is .Seed(n) { s.rng = chacha_seeded(n) }
+    s.sync()
+    setting.name()
+}
+
+/// `name = value` for `:set` (spec §3.9).
+priv fn Session.setting_line(s: Session, name: str) -> str { "$name = ${setting_value(s.config, name)}" }
+
+/// `$ans` in at most `ans_width` display columns (0 for no limit), and the numbers of variables
+/// and functions, for a prompt (spec §5.10).
+pub fn Session.summary(mut s: Session, ans_width: u64) -> Summary {
+    s.sync()
+    let ans: Option<str> = .None
+    if s.env.var_index("ans") is .Some(i) {
+        let v = s.env.vars[i].value.clone()
+        ans = (try show_within(v, mut s.uc, ans_width)).ok()
+    }
+    let count = s.env.vars.len()
+    let variables = if s.env.var_index("ans").is_some() { count - 1 } else { count }
+    Summary { ans, variables, functions: s.env.funcs.len() }
+}

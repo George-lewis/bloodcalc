@@ -1,0 +1,934 @@
+// Quantities: a number in SI base units, a dimension and a display unit (spec §7.1, §7.5).
+namespace bloodcalc
+
+/// Powers of length, mass, time, current, temperature, amount, luminous intensity and
+/// information (spec §7.1).
+@derive(Copy, Eq)
+pub struct Dim {
+    pub p: [i64; 8]
+}
+
+pub fn dimensionless() -> Dim { Dim { p: [0, 0, 0, 0, 0, 0, 0, 0] } }
+
+pub fn Dim.is_none(d: Dim) -> bool { d == dimensionless() }
+
+/// The names of the base dimensions in messages (spec §7.1).
+priv const DIMENSION_NAMES: [str; 8] = ["length", "mass", "time", "current", "temperature", "amount", "luminous intensity", "information"]
+
+priv const DL: u64 = 0
+priv const DM: u64 = 1
+priv const DT: u64 = 2
+priv const DI: u64 = 3
+priv const DTH: u64 = 4
+priv const DN: u64 = 5
+priv const DJ: u64 = 6
+priv const DB: u64 = 7
+
+priv fn dim_of(l: i64, m: i64, t: i64, i: i64, th: i64, n: i64, j: i64, b: i64) -> Dim { Dim { p: [l, m, t, i, th, n, j, b] } }
+
+/// A unit with its power, in a unit list for display.
+@derive(Copy, Eq)
+pub struct UnitPow {
+    pub u: UnitRef
+    pub p: i64
+}
+
+/// An exact factor to SI base units: num/den, times π if `pi`.
+priv struct Factor {
+    num: str
+    den: str
+    pi: bool
+}
+
+priv fn ratio(num: str, den: str) -> Factor { Factor { num: num.clone(), den: den.clone(), pi: false } }
+
+/// The factor and dimension of an unprefixed unit, by its primary symbol (spec §7.2.1).
+priv fn definition(symbol: str) -> (Factor, Dim) {
+    let one = ratio("1", "1")
+    let energy = dim_of(2, 1, -2, 0, 0, 0, 0, 0)
+    let pressure = dim_of(-1, 1, -2, 0, 0, 0, 0, 0)
+    let length = dim_of(1, 0, 0, 0, 0, 0, 0, 0)
+    let mass = dim_of(0, 1, 0, 0, 0, 0, 0, 0)
+    let time = dim_of(0, 0, 1, 0, 0, 0, 0, 0)
+    let volume = dim_of(3, 0, 0, 0, 0, 0, 0, 0)
+    // A US gallon is 3785411784 × 10^-12 m³.
+    match symbol {
+        "m" => (one, length)
+        "g" => (ratio("1", "1000"), mass)
+        "s" => (one, time)
+        "A" => (one, dim_of(0, 0, 0, 1, 0, 0, 0, 0))
+        "K" | "°C" | "°F" => (one, dim_of(0, 0, 0, 0, 1, 0, 0, 0))
+        "mol" => (one, dim_of(0, 0, 0, 0, 0, 1, 0, 0))
+        "cd" | "lm" => (one, dim_of(0, 0, 0, 0, 0, 0, 1, 0))
+        "Hz" | "Bq" => (one, dim_of(0, 0, -1, 0, 0, 0, 0, 0))
+        "N" => (one, dim_of(1, 1, -2, 0, 0, 0, 0, 0))
+        "Pa" => (one, pressure)
+        "J" => (one, energy)
+        "W" => (one, dim_of(2, 1, -3, 0, 0, 0, 0, 0))
+        "C" => (one, dim_of(0, 0, 1, 1, 0, 0, 0, 0))
+        "V" => (one, dim_of(2, 1, -3, -1, 0, 0, 0, 0))
+        "F" => (one, dim_of(-2, -1, 4, 2, 0, 0, 0, 0))
+        "Ω" => (one, dim_of(2, 1, -3, -2, 0, 0, 0, 0))
+        "S" => (one, dim_of(-2, -1, 3, 2, 0, 0, 0, 0))
+        "Wb" => (one, dim_of(2, 1, -2, -1, 0, 0, 0, 0))
+        "T" => (one, dim_of(0, 1, -2, -1, 0, 0, 0, 0))
+        "H" => (one, dim_of(2, 1, -2, -2, 0, 0, 0, 0))
+        "lx" => (one, dim_of(-2, 0, 0, 0, 0, 0, 1, 0))
+        "Gy" | "Sv" => (one, dim_of(2, 0, -2, 0, 0, 0, 0, 0))
+        "kat" => (one, dim_of(0, 0, -1, 0, 0, 1, 0, 0))
+        "min" => (ratio("60", "1"), time)
+        "h" => (ratio("3600", "1"), time)
+        "d" => (ratio("86400", "1"), time)
+        "wk" => (ratio("604800", "1"), time)
+        "yr" => (ratio("31557600", "1"), time)
+        "L" => (ratio("1", "1000"), volume)
+        "t" => (ratio("1000", "1"), mass)
+        "°" => (Factor { num: "1", den: "180", pi: true }, dimensionless())
+        "grad" => (Factor { num: "1", den: "200", pi: true }, dimensionless())
+        "turn" => (Factor { num: "2", den: "1", pi: true }, dimensionless())
+        "ha" => (ratio("10000", "1"), dim_of(2, 0, 0, 0, 0, 0, 0, 0))
+        "bar" => (ratio("100000", "1"), pressure)
+        "eV" => (ratio("1602176634", "10000000000000000000000000000"), energy)
+        "Wh" => (ratio("3600", "1"), energy)
+        "in" => (ratio("254", "10000"), length)
+        "ft" => (ratio("3048", "10000"), length)
+        "yd" => (ratio("9144", "10000"), length)
+        "mi" => (ratio("1609344", "1000"), length)
+        "oz" => (ratio("28349523125", "1000000000000"), mass)
+        "lb" => (ratio("45359237", "100000000"), mass)
+        "gal" => (ratio("3785411784", "1000000000000"), volume)
+        "qt" => (ratio("3785411784", "4000000000000"), volume)
+        "pt" => (ratio("3785411784", "8000000000000"), volume)
+        "floz" => (ratio("3785411784", "128000000000000"), volume)
+        "mph" => (ratio("1609344", "3600000"), dim_of(1, 0, -1, 0, 0, 0, 0, 0))
+        // 0.45359237 kg × 9.80665 m/s² ÷ (0.0254 m)²
+        "psi" => (ratio("44482216152605", "6451600000"), pressure)
+        "bit" => (one, dim_of(0, 0, 0, 0, 0, 0, 0, 1))
+        "B" => (ratio("8", "1"), dim_of(0, 0, 0, 0, 0, 0, 0, 1))
+        // `rad`, `sr`
+        _ => (one, dimensionless())
+    }
+}
+
+priv fn primary(u: UnitRef) -> str { UNITS[u.unit].symbols[0] }
+
+/// The dimension of a unit.
+pub fn unit_dim(u: UnitRef) -> Dim { definition(primary(u)).1 }
+
+/// The exact factor of a unit, with its prefix, to SI base units.
+pub fn unit_factor(u: UnitRef) -> Number {
+    let (f, _) = definition(primary(u))
+    let x = q_new(std.bigint.BigInt.parse(f.num) ?? bigu(1), std.bigint.BigInt.parse(f.den) ?? bigu(1))
+    if u.has_prefix() {
+        let s = PREFIXES[u.prefix].scale
+        let base: u64 = if s.binary { 2 } else { 10 }
+        let power = q_big(bigu(base).pow(s.exp.unsigned_abs().to_u32()))
+        x = if s.exp < 0 { q_div_exact(x, power) } else { x.mul(power) }
+    }
+    if f.pi { num_form(x, .Pi) } else { num_rational(x) }
+}
+
+/// The unit with this primary symbol.
+pub fn unit_named(symbol: str) -> UnitRef {
+    for i in 0..UNIT_COUNT {
+        if UNITS[i].symbols[0] == symbol { return UnitRef { unit: i, prefix: NO_PREFIX } }
+    }
+    UnitRef { unit: 0, prefix: NO_PREFIX }
+}
+
+/// The SI prefix 10^exp, if there is one.
+pub fn decimal_prefix(exp: i64) -> u64 {
+    for i in 0..PREFIX_COUNT {
+        let s = PREFIXES[i].scale
+        if !s.binary && s.exp == exp { return i }
+    }
+    NO_PREFIX
+}
+
+priv fn binary_prefix(exp: i64) -> u64 {
+    for i in 0..PREFIX_COUNT {
+        let s = PREFIXES[i].scale
+        if s.binary && s.exp == exp { return i }
+    }
+    NO_PREFIX
+}
+
+priv const POWER_LIMIT: i64 = 2147483647
+
+/// The dimension of a unit list; `.None` if a power would be too large.
+pub fn list_dim(list: Vec<UnitPow>) -> Option<Dim> {
+    let d = dimensionless()
+    for e in list {
+        let ud = unit_dim(e.u)
+        for i in 0..8u64 {
+            let v = d.p[i] + ud.p[i] * e.p
+            if v > POWER_LIMIT || v < 0 - POWER_LIMIT { return .None }
+            d.p[i] = v
+        }
+    }
+    .Some(d)
+}
+
+/// Merges a unit list (spec §7.5.2): each unit with the same dimension as an earlier one is
+/// converted into it and the powers are added; units whose power becomes 0 are removed.
+pub fn merge(list: Vec<UnitPow>) -> Option<Vec<UnitPow>> {
+    let out: Vec<UnitPow> = []
+    for e in list {
+        let d = unit_dim(e.u)
+        let found = false
+        for j in 0..out.len() {
+            if !found && unit_dim(out[j].u) == d {
+                let v = out[j].p + e.p
+                if v > POWER_LIMIT || v < 0 - POWER_LIMIT { return .None }
+                out[j] = UnitPow { u: out[j].u, p: v }
+                found = true
+            }
+        }
+        if !found { out.push(e) }
+    }
+    let kept: Vec<UnitPow> = []
+    for e in out {
+        if e.p != 0 { kept.push(e) }
+    }
+    .Some(kept)
+}
+
+/// The SI base units for a dimension, in the order `kg m s A K mol cd bit` (spec §7.5.2).
+pub fn base_list(d: Dim) -> Vec<UnitPow> {
+    let kg = UnitRef { unit: unit_named("g").unit, prefix: decimal_prefix(3) }
+    let order: [(u64, UnitRef); 8] = [
+        (DM, kg),
+        (DL, unit_named("m")),
+        (DT, unit_named("s")),
+        (DI, unit_named("A")),
+        (DTH, unit_named("K")),
+        (DN, unit_named("mol")),
+        (DJ, unit_named("cd")),
+        (DB, unit_named("bit")),
+    ]
+    let out: Vec<UnitPow> = []
+    for entry in order {
+        if d.p[entry.0] != 0 { out.push(UnitPow { u: entry.1, p: d.p[entry.0] }) }
+    }
+    out
+}
+
+/// What a quantity is shown in, beyond its written units: set by `to` (spec §7.7).
+pub enum Pin {
+    /// `to written`, `to best`, `to base`.
+    Mode(UnitDisplay)
+    /// `to U`: the list is U.
+    PinUnits
+    /// `to 30 min`: shown as a multiple of `number` × the list.
+    Multiple { number: Number, text: str }
+    /// `to °C`, `to °F`.
+    Temperature(UnitRef)
+}
+
+/// The display unit (spec §7.1): the written units, and a `to` that chose otherwise.
+pub struct QDisplay {
+    pub list: Vec<UnitPow>
+    pub pin: Option<Pin>
+}
+
+pub struct Quantity {
+    /// The value in SI base units.
+    pub value: Number
+    pub dim: Dim
+    pub display: QDisplay
+    /// The output base of a dimensionless value (spec §3.2.3), if it has one.
+    pub base: Option<u32>
+}
+
+/// What the evaluator and display need besides the numbers' context.
+pub struct UnitCtx {
+    pub ctx: Ctx
+    pub style: Style
+    pub mode: UnitDisplay
+    /// The `base` setting: the output base of values without one of their own.
+    pub base: u32
+}
+
+/// A unit error, with its hints (spec §7.10).
+@derive(Eq, Show)
+pub struct UnitError {
+    pub kind: Kind
+    pub message: str
+    pub hints: Vec<str>
+}
+
+priv fn unit_error(kind: Kind, message: str) -> UnitError { UnitError { kind, message: message.clone(), hints: [] } }
+
+priv fn power_too_large() -> UnitError { unit_error(.InvalidPower, "a unit power would be too large") }
+
+/// The error for `to` between different dimensions (spec §7.10). The hints say what the units
+/// on each side mean, and point to `°F` or `°C` when a temperature is converted to the farad
+/// `F` or the coulomb `C`.
+priv fn conversion_error(from: Quantity, to: Vec<UnitPow>, to_dim: Dim) -> UnitError {
+    let message = "cannot convert ${dimension_text(from.dim)} to ${dimension_text(to_dim)}"
+    let from_units: Vec<UnitPow> = from.display.list.clone()
+    if from.display.pin is .Some(pin) {
+        if pin is .Temperature(scale) { from_units = [UnitPow { u: scale, p: 1 }] }
+    }
+    let meanings: Vec<str> = []
+    for list in [from_units, to.clone()] {
+        if list.is_empty() { continue }
+        let symbols = symbols_text(list)
+        let words = words_text(list)
+        if symbols != words {
+            let m = "$symbols means $words"
+            let seen = false
+            for s in meanings {
+                if s == m { seen = true }
+            }
+            if !seen { meanings.push(m) }
+        }
+    }
+    let hints: Vec<str> = []
+    if !meanings.is_empty() { hints.push(std.text.join(meanings, "; ")) }
+    if from.dim == dim_of(0, 0, 0, 0, 1, 0, 0, 0) && to.len() == 1 && to[0].p == 1 && !to[0].u.has_prefix() {
+        let s = to[0].u.symbol()
+        if s == "F" { hints.push("for Fahrenheit write °F") }
+        if s == "C" { hints.push("for Celsius write °C") }
+    }
+    UnitError { kind: .InvalidConversion, message, hints }
+}
+
+/// The unit shown to the user, in the effective display (spec §7.5.2).
+pub enum Shown {
+    ShownList(Vec<UnitPow>)
+    ShownMultiple { number: Number, text: str, list: Vec<UnitPow> }
+    ShownTemperature(UnitRef)
+}
+
+/// The offset of the Celsius scale: 0 °C is 273.15 K.
+priv fn celsius_offset() -> Number { num_rational(q(27_315, 100)) }
+
+priv fn is_fahrenheit(u: UnitRef) -> bool { primary(u) == "°F" }
+
+priv fn nine_fifths() -> Number { num_rational(q(9, 5)) }
+
+/// A temperature on the scale `u` in kelvin (spec §7.9).
+pub fn temperature_to_kelvin(t: Number, u: UnitRef, mut ctx: Ctx) -> Number fails { NumError } {
+    let celsius = if is_fahrenheit(u) { t.sub(num_int(32), mut ctx)?.div(nine_fifths(), mut ctx)? } else { t.clone() }
+    celsius.add(celsius_offset(), mut ctx)?
+}
+
+priv fn kelvin_to_temperature(k: Number, u: UnitRef, mut ctx: Ctx) -> Number fails { NumError } {
+    let celsius = k.sub(celsius_offset(), mut ctx)?
+    if is_fahrenheit(u) { return celsius.mul(nine_fifths(), mut ctx)?.add(num_int(32), mut ctx)? }
+    celsius
+}
+
+/// The factor of a unit list.
+pub fn list_factor(list: Vec<UnitPow>, mut ctx: Ctx) -> Number fails { NumError } {
+    let f = num_one()
+    for e in list {
+        f = f.mul(unit_factor(e.u).pow(num_int(e.p), mut ctx)?, mut ctx)?
+    }
+    f
+}
+
+/// The base dimension of `d`, if it is one base dimension to the power 1.
+priv fn single_base_dimension(d: Dim) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..8u64 {
+        let p = d.p[i]
+        if p == 0 { continue }
+        if p == 1 && found.is_none() {
+            found = .Some(i)
+        } else {
+            return .None
+        }
+    }
+    found
+}
+
+priv const NAMED_UNITS: [str; 13] = ["N", "Pa", "J", "W", "C", "V", "F", "Ω", "S", "Wb", "T", "H", "Hz"]
+priv const BASE_UNITS: [str; 8] = ["m", "g", "s", "A", "K", "mol", "cd", "B"]
+
+/// The unit list of `best` (spec §7.5.2).
+pub fn best_list(value: Number, d: Dim, mut uc: UnitCtx) -> Vec<UnitPow> fails { NumError } {
+    if d.is_none() { return [] }
+    let chosen: Option<UnitRef> = .None
+    for s in NAMED_UNITS {
+        let u = unit_named(s)
+        if chosen.is_none() && unit_dim(u) == d { chosen = .Some(u) }
+    }
+    if chosen.is_none() {
+        if single_base_dimension(d) is .Some(i) { chosen = .Some(unit_named(BASE_UNITS[i])) }
+    }
+    let .Some(c) = chosen else { return base_list(d) }
+    // A complex value is placed by its size, |z| (spec §3.10.4).
+    let in_unit = value.magnitude(mut uc.ctx)?.div(unit_factor(c), mut uc.ctx)?
+    if primary(c) == "B" { return [UnitPow { u: best_binary(in_unit, c, mut uc)?, p: 1 }] }
+    // The SI prefix 10^(3k) that puts the number shown in [1, 1000), or the nearest one.
+    let style = uc.style
+    let .Some(e10) = shown_exponent(in_unit, style, mut uc.ctx)? else { return [UnitPow { u: c, p: 1 }] }
+    let exp = imin(imax(idiv_floor(e10, 3), -10), 10) * 3
+    let prefix = if exp == 0 { NO_PREFIX } else { decimal_prefix(exp) }
+    [UnitPow { u: UnitRef { unit: c.unit, prefix }, p: 1 }]
+}
+
+/// Bytes with the binary prefix 2^(10k) that puts the number shown in [1, 1024): none below
+/// 1 B, `Ei` at most (spec §7.5.2). The prefix is chosen after rounding.
+priv fn best_binary(bytes: Number, byte: UnitRef, mut uc: UnitCtx) -> UnitRef fails { NumError } {
+    let limit = q_int(1024)
+    let k: i64 = 0
+    let n = bytes.magnitude(mut uc.ctx)?
+    let style = uc.style
+    while k < 6 && shown_value(n, style, mut uc.ctx)?.abs() >= limit {
+        k += 1
+        n = n.div(num_int(1024), mut uc.ctx)?
+    }
+    let prefix = if k == 0 { NO_PREFIX } else { binary_prefix(10 * k) }
+    UnitRef { unit: byte.unit, prefix }
+}
+
+pub fn quantity_plain(move value: Number) -> Quantity {
+    Quantity { value, dim: dimensionless(), display: QDisplay { list: [], pin: .None }, base: .None }
+}
+
+/// A unit word as a value: 1 of that unit (spec §7.2).
+pub fn quantity_of_unit(u: UnitRef) -> Quantity {
+    Quantity { value: unit_factor(u), dim: unit_dim(u), display: QDisplay { list: [UnitPow { u, p: 1 }], pin: .None }, base: .None }
+}
+
+/// `number` times the units of a quantity literal (spec §7.3.2).
+pub fn quantity_literal(number: Number, units: Vec<UnitPow>, mut ctx: Ctx) -> Quantity fails { NumError, UnitError } {
+    let .Some(d) = list_dim(units) else { fail power_too_large() }
+    let value = number.mul(list_factor(units, mut ctx)?, mut ctx)?
+    let .Some(list) = merge(units) else { fail power_too_large() }
+    Quantity { value, dim: d, display: QDisplay { list, pin: .None }, base: .None }
+}
+
+pub fn Quantity.is_dimensionless(x: Quantity) -> bool { x.dim.is_none() }
+
+/// The same units and display with another number.
+pub fn Quantity.with_value(x: Quantity, move value: Number) -> Quantity {
+    Quantity { value, dim: x.dim, display: x.display.clone(), base: x.base }
+}
+
+/// The unit list this value is shown in, and the number shown, in the effective display.
+pub fn Quantity.shown(x: Quantity, mut uc: UnitCtx) -> Shown fails { NumError } {
+    let mode = uc.mode
+    if x.display.pin is .Some(pin) {
+        match pin {
+            .Mode(m) => mode = m
+            .PinUnits => mode = .Written
+            .Multiple { number, text } => return .ShownMultiple { number: number.clone(), text: text.clone(), list: x.display.list.clone() }
+            .Temperature(u) => return .ShownTemperature(u)
+        }
+    }
+    match mode {
+        .Written => .ShownList(x.written_list())
+        .Best => .ShownList(best_list(x.value, x.dim, mut uc)?)
+        .Base => .ShownList(base_list(x.dim))
+    }
+}
+
+/// The written list, if it matches the dimension (it always should); otherwise base units.
+priv fn Quantity.written_list(x: Quantity) -> Vec<UnitPow> {
+    if list_dim(x.display.list) is .Some(d) {
+        if d == x.dim { return x.display.list.clone() }
+    }
+    base_list(x.dim)
+}
+
+/// The units to combine in `×`, `÷`, `^` and roots: `best` and `base` become their lists.
+priv fn Quantity.concrete(x: Quantity, mut uc: UnitCtx) -> Vec<UnitPow> fails { NumError } {
+    if x.display.pin is .Some(pin) {
+        match pin {
+            .Mode(m) => {
+                if m == .Best { return best_list(x.value, x.dim, mut uc)? }
+                if m == .Base { return base_list(x.dim) }
+            }
+            .Temperature(_) => return [UnitPow { u: unit_named("K"), p: 1 }]
+            _ => {}
+        }
+    }
+    x.written_list()
+}
+
+/// The value as a number in a display unit.
+pub fn Quantity.in_shown(x: Quantity, shown: Shown, mut ctx: Ctx) -> Number fails { NumError } {
+    match shown {
+        .ShownList(list) => x.value.div(list_factor(list, mut ctx)?, mut ctx)?
+        .ShownMultiple { number, list, .. } => {
+            let f = number.mul(list_factor(list, mut ctx)?, mut ctx)?
+            x.value.div(f, mut ctx)?
+        }
+        .ShownTemperature(u) => kelvin_to_temperature(x.value, u, mut ctx)?
+    }
+}
+
+/// A value from a number in a display unit.
+pub fn Quantity.with_shown(x: Quantity, n: Number, shown: Shown, mut ctx: Ctx) -> Quantity fails { NumError } {
+    let value = match shown {
+        .ShownList(list) => n.mul(list_factor(list, mut ctx)?, mut ctx)?
+        .ShownMultiple { number, list, .. } => n.mul(number.mul(list_factor(list, mut ctx)?, mut ctx)?, mut ctx)?
+        .ShownTemperature(u) => temperature_to_kelvin(n, u, mut ctx)?
+    }
+    x.with_value(value)
+}
+
+/// The rounding functions of spec §7.6, applied to the number shown.
+@derive(Copy, Eq)
+pub enum RoundFn { RFloor, RCeil, RTrunc, RRound }
+
+priv fn apply_round(f: RoundFn, n: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    match f {
+        .RFloor => n.floor(mut ctx)?
+        .RCeil => n.ceil(mut ctx)?
+        .RTrunc => n.trunc(mut ctx)?
+        .RRound => n.round(mut ctx)?
+    }
+}
+
+/// Applies `f` to the number shown in the display unit (spec §7.6: rounding functions).
+pub fn Quantity.round_with(x: Quantity, f: RoundFn, mut uc: UnitCtx) -> Quantity fails { NumError } {
+    if x.display.list.is_empty() && x.display.pin.is_none() && x.is_dimensionless() {
+        return quantity_plain(apply_round(f, x.value, mut uc.ctx)?)
+    }
+    let shown = x.shown(mut uc)?
+    let n = x.in_shown(shown, mut uc.ctx)?
+    x.with_shown(apply_round(f, n, mut uc.ctx)?, shown, mut uc.ctx)?
+}
+
+pub fn Quantity.negate(x: Quantity, mut ctx: Ctx) -> Quantity fails { NumError } {
+    x.with_value(num_zero().sub(x.value, mut ctx)?)
+}
+
+pub fn Quantity.qabs(x: Quantity, mut ctx: Ctx) -> Quantity fails { NumError } { x.with_value(x.value.abs(mut ctx)?) }
+
+/// `+`, `-` and `%`: equal dimensions; the left operand's display (spec §7.5.1).
+pub fn Quantity.qadd(a: Quantity, b: Quantity, mut uc: UnitCtx) -> Quantity fails { NumError, UnitError } {
+    same_dimension(a, b, "+", mut uc)?
+    a.with_value(a.value.add(b.value, mut uc.ctx)?)
+}
+
+pub fn Quantity.qsub(a: Quantity, b: Quantity, mut uc: UnitCtx) -> Quantity fails { NumError, UnitError } {
+    same_dimension(a, b, "-", mut uc)?
+    a.with_value(a.value.sub(b.value, mut uc.ctx)?)
+}
+
+pub fn Quantity.qrem(a: Quantity, b: Quantity, mut uc: UnitCtx) -> Quantity fails { NumError, UnitError } {
+    same_dimension(a, b, "%", mut uc)?
+    a.with_value(a.value.rem(b.value, mut uc.ctx)?)
+}
+
+pub fn Quantity.qhypot(a: Quantity, b: Quantity, mut uc: UnitCtx) -> Quantity fails { NumError, UnitError } {
+    same_dimension(a, b, "hypot", mut uc)?
+    a.with_value(a.value.hypot(b.value, mut uc.ctx)?)
+}
+
+/// `×` and `÷`: the powers add; the display units are joined and merged (spec §7.5.2).
+pub fn Quantity.product(a: Quantity, b: Quantity, divide: bool, mut uc: UnitCtx) -> Quantity fails { NumError, UnitError } {
+    let value = if divide { a.value.div(b.value, mut uc.ctx)? } else { a.value.mul(b.value, mut uc.ctx)? }
+    let sign: i64 = if divide { -1 } else { 1 }
+    let d = a.dim
+    for i in 0..8u64 {
+        let v = d.p[i] + b.dim.p[i] * sign
+        if v > POWER_LIMIT || v < 0 - POWER_LIMIT { fail power_too_large() }
+        d.p[i] = v
+    }
+    let list = a.concrete(mut uc)?
+    for e in b.concrete(mut uc)? { list.push(UnitPow { u: e.u, p: e.p * sign }) }
+    let .Some(merged) = merge(list) else { fail power_too_large() }
+    Quantity { value, dim: d, display: QDisplay { list: merged, pin: .None }, base: .None }
+}
+
+/// p·r as an integer, if it is one.
+priv fn scale_power(p: i64, r: rational.Rational) -> Option<i64> {
+    let s = q_int(p).mul(r)
+    if !s.is_int() { return .None }
+    let v = s.num().to_i64_checked() ?? { return .None }
+    if v > POWER_LIMIT || v < 0 - POWER_LIMIT { return .None }
+    .Some(v)
+}
+
+/// `^` (spec §7.5.1): a dimensionless exponent; with a dimensioned base, a rational one that
+/// gives whole powers.
+pub fn Quantity.qpow(x: Quantity, exponent: Quantity, mut uc: UnitCtx) -> Quantity fails { NumError, UnitError } {
+    if !exponent.is_dimensionless() {
+        fail unit_error(.NeedsDimensionless, "^ needs a dimensionless exponent, got ${dimension_text(exponent.dim)}")
+    }
+    let e = exponent.value
+    let value = x.value.pow(e, mut uc.ctx)?
+    if x.is_dimensionless() && x.display.list.is_empty() { return quantity_plain(value) }
+    let ratio: Option<rational.Rational> = if e.marked { .None } else { e.as_rational() }
+    let .Some(r) = ratio else {
+        if x.is_dimensionless() { return quantity_plain(value) }
+        fail unit_error(.InvalidPower, "^ needs a rational exponent for a value in ${powers_text(x.display.list)}")
+    }
+    let d = dimensionless()
+    for i in 0..8u64 {
+        match scale_power(x.dim.p[i], r) {
+            .Some(s) => d.p[i] = s
+            .None => {
+                if !r.is_int() {
+                    fail unit_error(.InvalidPower, "^ needs powers divisible by ${r.den().to_str()}, got ${powers_text(x.concrete(mut uc)?)}")
+                }
+                fail power_too_large()
+            }
+        }
+    }
+    let list: Vec<UnitPow> = []
+    let whole = true
+    for entry in x.concrete(mut uc)? {
+        match scale_power(entry.p, r) {
+            .Some(s) => list.push(UnitPow { u: entry.u, p: s })
+            .None => whole = false
+        }
+    }
+    powered(value, d, if whole { .Some(list) } else { .None })
+}
+
+priv fn powered(move value: Number, d: Dim, list: Option<Vec<UnitPow>>) -> Quantity {
+    // If the display powers do not divide, show the base units.
+    let shown: Vec<UnitPow> = base_list(d)
+    if list is .Some(l) {
+        if merge(l) is .Some(m) { shown = m }
+    }
+    Quantity { value, dim: d, display: QDisplay { list: shown, pin: .None }, base: .None }
+}
+
+/// `sqrt` (k = 2) and `cbrt` (k = 3): every power divisible by k (spec §7.6).
+pub fn Quantity.root(x: Quantity, k: i64, mut uc: UnitCtx) -> Quantity fails { NumError, UnitError } {
+    let name = if k == 2 { "sqrt" } else { "cbrt" }
+    let what = if k == 2 { "even powers" } else { "powers divisible by $k" }
+    let value = if k == 2 { x.value.sqrt(mut uc.ctx)? } else { x.value.cbrt(mut uc.ctx)? }
+    if x.is_dimensionless() && x.display.list.is_empty() { return quantity_plain(value) }
+    for i in 0..8u64 {
+        if x.dim.p[i] % k != 0 {
+            fail unit_error(.InvalidPower, "$name needs $what, got ${powers_text(x.concrete(mut uc)?)}")
+        }
+    }
+    let d = dimensionless()
+    for i in 0..8u64 { d.p[i] = x.dim.p[i] / k }
+    let list: Vec<UnitPow> = []
+    let whole = true
+    for entry in x.concrete(mut uc)? {
+        if entry.p % k == 0 { list.push(UnitPow { u: entry.u, p: entry.p / k }) } else { whole = false }
+    }
+    powered(value, d, if whole { .Some(list) } else { .None })
+}
+
+/// The number, for a function that needs a dimensionless argument (spec §7.6).
+pub fn Quantity.needs_dimensionless(x: Quantity, name: str) -> Number fails { UnitError } {
+    if !x.is_dimensionless() {
+        fail unit_error(.NeedsDimensionless, "$name needs a dimensionless argument, got ${dimension_text(x.dim)}")
+    }
+    x.value.clone()
+}
+
+/// A comparison: equal dimensions, a dimensionless 0 or 1.
+pub fn quantity_compare(a: Quantity, b: Quantity, accept: [Ordering], mut uc: UnitCtx) -> Quantity fails { NumError, UnitError } {
+    same_dimension(a, b, "compare", mut uc)?
+    quantity_plain(num_compare(a.value, b.value, accept, mut uc.ctx)?)
+}
+
+/// `max` and `min`: equal dimensions; the first argument's display.
+pub fn quantity_extreme(args: Vec<Quantity>, order: Ordering, name: str, mut uc: UnitCtx) -> Quantity fails { NumError, UnitError } {
+    if args.is_empty() { return quantity_plain(num_extreme([], order, mut uc.ctx)?) }
+    for i in 1..args.len() { same_dimension(args[0], args[i], name, mut uc)? }
+    let values: Vec<Number> = []
+    for a in args { values.push(a.value.clone()) }
+    args[0].with_value(num_extreme(values, order, mut uc.ctx)?)
+}
+
+/// `to U`, `to 30 min` (spec §7.7).
+pub fn Quantity.convert(x: Quantity, target: Quantity, multiple: Option<(Number, str)>) -> Quantity fails { UnitError } {
+    if x.dim != target.dim { fail conversion_error(x, target.display.list, target.dim) }
+    let pin: Pin = .PinUnits
+    if multiple is .Some(m) { pin = .Multiple { number: m.0.clone(), text: m.1.clone() } }
+    Quantity { value: x.value.clone(), dim: x.dim, display: QDisplay { list: target.display.list.clone(), pin: .Some(pin) }, base: .None }
+}
+
+/// `to °C`, `to °F` (spec §7.9).
+pub fn Quantity.convert_temperature(x: Quantity, scale: UnitRef) -> Quantity fails { UnitError } {
+    if x.value.is_complex() { fail unit_error(.Domain, "a temperature cannot be complex") }
+    let kelvin = dim_of(0, 0, 0, 0, 1, 0, 0, 0)
+    if x.dim != kelvin { fail conversion_error(x, [UnitPow { u: scale, p: 1 }], kelvin) }
+    Quantity {
+        value: x.value.clone()
+        dim: x.dim
+        display: QDisplay { list: [UnitPow { u: unit_named("K"), p: 1 }], pin: .Some(.Temperature(scale)) }
+        base: .None
+    }
+}
+
+/// `to written`, `to best`, `to base`.
+pub fn Quantity.convert_mode(x: Quantity, mode: UnitDisplay) -> Quantity {
+    Quantity { value: x.value.clone(), dim: x.dim, display: QDisplay { list: x.written_list(), pin: .Some(.Mode(mode)) }, base: x.base }
+}
+
+/// Checks that two operands have the same dimension (spec §7.5.1).
+pub fn same_dimension(a: Quantity, b: Quantity, op: str, mut uc: UnitCtx) fails { UnitError } {
+    if a.dim == b.dim { return }
+    let x = dimension_text(a.dim)
+    let y = dimension_text(b.dim)
+    let message = match op {
+        "+" => "cannot add $x and $y"
+        "-" => "cannot subtract $y from $x"
+        "compare" => "cannot compare $x and $y"
+        _ => "$op needs equal dimensions, got $x and $y"
+    }
+    // `5 m + 1`: suggest the unit for the plain number.
+    let a_plain = a.dim.is_none()
+    let b_plain = b.dim.is_none()
+    if a_plain == b_plain { fail unit_error(.DimensionMismatch, message) }
+    let units = if a_plain { symbols_text(b.display.list) } else { symbols_text(a.display.list) }
+    let hints: Vec<str> = []
+    if !units.is_empty() {
+        let shown = if a_plain { brief(a.value, mut uc.ctx) } else { brief(b.value, mut uc.ctx) }
+        hints.push("give the number a unit, such as $shown $units")
+    }
+    fail UnitError { kind: .DimensionMismatch, message, hints }
+}
+
+/// A dimension in messages: `length`, `m/s`, or `a number without units` (spec §7.10).
+pub fn dimension_text(d: Dim) -> str {
+    if d.is_none() { return "a number without units" }
+    if single_base_dimension(d) is .Some(i) { return DIMENSION_NAMES[i] }
+    units_text(base_list(d), false)
+}
+
+/// Units with every power written out, for messages: `m¹`, `m²·s⁻¹`.
+pub fn powers_text(list: Vec<UnitPow>) -> str {
+    let parts: Vec<str> = []
+    for e in list { parts.push("${e.u.symbol()}${superscript(e.p < 0, "${e.p.unsigned_abs()}")}") }
+    std.text.join(parts, "·")
+}
+
+// ---- how quantities are written (spec §7.5.3) ----
+
+priv fn power_text(p: i64) -> str { if p == 1 { "" } else { superscript(p < 0, "${p.unsigned_abs()}") } }
+
+/// A unit's name in output: its symbol, or its long name for an uncommon prefixed unit.
+priv fn unit_name(u: UnitRef, plural: bool) -> str {
+    if u.shown_as_symbol() { return u.symbol() }
+    u.long_name(plural) ?? u.symbol()
+}
+
+@derive(Copy, Eq)
+priv enum Naming { Names, Symbols }
+
+priv fn named(how: Naming, u: UnitRef, plural: bool) -> str {
+    match how {
+        .Names => unit_name(u, plural)
+        .Symbols => u.symbol()
+    }
+}
+
+/// A unit list as text: `kg·m²/(s³·A)`, `m⁻¹` (spec §7.5.3). Spelled-out names in the numerator
+/// are plural if `plural`.
+pub fn units_text(list: Vec<UnitPow>, plural: bool) -> str { list_text(list, .Names, plural) }
+
+/// A unit list written with symbols only, for messages: `mi/gal`, `km/h`.
+pub fn symbols_text(list: Vec<UnitPow>) -> str { list_text(list, .Symbols, false) }
+
+/// A unit list in words, for messages: `mile per gallon`, `meter per second squared`.
+pub fn words_text(list: Vec<UnitPow>) -> str {
+    let above: Vec<str> = []
+    let below: Vec<str> = []
+    for e in list {
+        let name = e.u.long_name(false) ?? e.u.symbol()
+        let n = e.p.unsigned_abs()
+        let word = if n == 1 { name } else if n == 2 { "$name squared" } else if n == 3 { "$name cubed" } else { "$name to the power $n" }
+        if e.p > 0 { above.push(word) } else if e.p < 0 { below.push(word) }
+    }
+    let text = std.text.join(above, " ")
+    if !below.is_empty() {
+        if !text.is_empty() { text.push(" ") }
+        text.push("per ")
+        text.push(std.text.join(below, " "))
+    }
+    text
+}
+
+priv fn list_text(list: Vec<UnitPow>, how: Naming, plural: bool) -> str {
+    let positive: Vec<str> = []
+    let negative: Vec<UnitPow> = []
+    for e in list {
+        if e.p > 0 { positive.push("${named(how, e.u, plural)}${power_text(e.p)}") }
+        if e.p < 0 { negative.push(e) }
+    }
+    if positive.is_empty() {
+        let parts: Vec<str> = []
+        for e in negative { parts.push("${named(how, e.u, plural)}${power_text(e.p)}") }
+        return std.text.join(parts, "·")
+    }
+    let text = std.text.join(positive, "·")
+    if !negative.is_empty() {
+        let below: Vec<str> = []
+        for e in negative { below.push("${named(how, e.u, false)}${power_text(0 - e.p)}") }
+        text.push("/")
+        if below.len() == 1 {
+            text.push(below[0])
+        } else {
+            text.push("(${std.text.join(below, "·")})")
+        }
+    }
+    text
+}
+
+/// The text after a number: ` km/h`, `°`, or nothing.
+priv fn unit_suffix(list: Vec<UnitPow>, plural: bool) -> str {
+    let text = units_text(list, plural)
+    if text.is_empty() || text.starts_with("°") { text } else { " $text" }
+}
+
+/// The unit text for a shown value: units, a multiple, or a temperature scale.
+priv fn shown_suffix(shown: Shown, plural: bool) -> str {
+    match shown {
+        .ShownList(list) => unit_suffix(list, plural)
+        .ShownMultiple { number, text, list } => " × $text${unit_suffix(list, !number.is_exactly_one())}"
+        .ShownTemperature(u) => " ${u.symbol()}"
+    }
+}
+
+/// A value as shown after `=>` (spec §3.2.1), and the plain value (spec §5.6): a single number,
+/// without `≈` and without an exact form, with its units.
+pub struct ShownValue {
+    pub text: str
+    pub plain: str
+    /// Rounding for display could not be decided (spec §3.1.3).
+    pub marked: bool
+}
+
+/// Whether a value is shown in another base: dimensionless, without units.
+priv fn radix_of(x: Quantity, shown: Shown, uc: UnitCtx) -> u32 {
+    let radix = x.base ?? uc.base
+    if radix == 10 || !x.is_dimensionless() { return 10 }
+    if shown is .ShownList(list) {
+        if list.is_empty() { return radix }
+    }
+    10
+}
+
+pub fn show_quantity(x: Quantity, mut uc: UnitCtx) -> ShownValue fails { NumError } {
+    let shown = x.shown(mut uc)?
+    // A dimensionless value without units is shown in its own base, or the `base` setting
+    // (spec §3.2.3). Values with units are always decimal.
+    let radix = radix_of(x, shown, uc)
+    if radix != 10 {
+        let r = in_radix(x.value, radix, uc.style.precision, mut uc.ctx)?
+        let text = if r.rounded || x.value.marked { "≈ ${r.text}" } else { r.text.clone() }
+        return ShownValue { text, plain: r.text.clone(), marked: r.marked }
+    }
+    let n = x.in_shown(shown, mut uc.ctx)?.marked_if(x.value.marked)
+    let style = uc.style
+    let parts = number_parts(n, style, mut uc.ctx)?
+    let plural = !n.is_exactly_one()
+    let suffix = shown_suffix(shown, plural)
+    // A unit directly after a fraction would read back as dividing by a quantity literal:
+    // `3/4 m` is 3 ÷ (4 m). So a fraction before a unit is parenthesized (spec §7.5.3). So is
+    // a complex number of more than one piece: `(3 + 4i) Ω`, but `2i m` (spec §3.10.4).
+    let multiple = shown is .ShownMultiple { .. }
+    if !suffix.is_empty() && !multiple {
+        let complex = n.is_complex()
+        parts.exact = wrap_part(parts.exact, complex)
+        parts.approx = wrap_part(parts.approx, complex)
+    }
+    // The plain value is the exact decimal or fraction if there is one and nothing was
+    // rounded; otherwise the rounded decimal.
+    let plain = if parts.approx is .Some(a) { "$a$suffix" } else if parts.exact is .Some(e) { "$e$suffix" } else { "" }
+    ShownValue { text: parts.join(suffix), plain, marked: parts.marked }
+}
+
+priv fn wrap_part(part: Option<str>, complex: bool) -> Option<str> {
+    let .Some(p) = part else { return .None }
+    if p.contains("/") || (complex && (p.contains(" ") || p.contains("∠"))) { return .Some("($p)") }
+    .Some(p.clone())
+}
+
+/// A short rendering for messages, in the written units: `5 km`, `≈ 0.84`.
+pub fn brief_quantity(x: Quantity, mut ctx: Ctx) -> str {
+    let list = x.display.list
+    if list.is_empty() { return brief(x.value, mut ctx) }
+    let r = try x.in_shown(.ShownList(list.clone()), mut ctx)
+    match r {
+        .Ok(n) => "${brief(n, mut ctx)}${unit_suffix(list, !n.is_exactly_one())}"
+        .Err(_) => brief(x.value, mut ctx)
+    }
+}
+
+/// The plain value (spec §5.6) for `{ans}` in a prompt (spec §5.10): the number in at most
+/// `width` display columns where it can be. The units and the base prefix are always shown in
+/// full, and do not count. A width of 0 means no limit.
+pub fn show_within(x: Quantity, mut uc: UnitCtx, width: u64) -> str fails { NumError } {
+    let plain = show_quantity(x, mut uc)?.plain
+    if width == 0 { return plain }
+    let shown = x.shown(mut uc)?
+    let radix = radix_of(x, shown, uc)
+    if radix != 10 { return within_radix(x.value, plain, radix, mut uc, width)? }
+    let n = x.in_shown(shown, mut uc.ctx)?
+    let suffix = shown_suffix(shown, !n.is_exactly_one())
+    // The number part of the plain value, without the parentheses of a complex number.
+    if plain.ends_with(suffix) {
+        let number = plain[..plain.len() - suffix.len()].clone()
+        if n.is_complex() && number.starts_with("(") && number.ends_with(")") { number = number[1..number.len() - 1].clone() }
+        if text_width(number) <= width { return plain }
+    }
+    // A complex number: the two parts share the width; ` + ` and `i` do not count.
+    let body = if n.is_complex() {
+        let (re, im) = n.re_im()
+        if re.is_exactly_zero() {
+            rectangular(.None, fit_decimal(im, mut uc, width)?)
+        } else {
+            let it = fit_decimal(im, mut uc, (width + 1) / 2)?
+            rectangular(.Some(fit_decimal(re, mut uc, width / 2)?), it)
+        }
+    } else {
+        fit_decimal(n, mut uc, width)?
+    }
+    if n.is_complex() && !suffix.is_empty() && body.contains(" ") { return "($body)$suffix" }
+    "$body$suffix"
+}
+
+/// A real number in at most `width` columns where it can be: fewer significant digits, then
+/// scientific notation; one digit in scientific notation if nothing fits.
+priv fn fit_decimal(n: Number, mut uc: UnitCtx, width0: u64) -> str fails { NumError } {
+    let width = umax(width0, 1)
+    let most = umin(uc.style.precision.to_u64(), width)
+    let power = uc.style.power
+    let p = most
+    while p >= 1 {
+        for scientific in [false, true] {
+            let number = compact(n, p.to_u32(), scientific, power, mut uc.ctx)?
+            if text_width(number) <= width { return number }
+        }
+        p -= 1
+    }
+    compact(n, 1, true, power, mut uc.ctx)?
+}
+
+/// A number in another base in at most `width` columns where it can be.
+priv fn within_radix(x: Number, plain: str, radix: u32, mut uc: UnitCtx, width: u64) -> str fails { NumError } {
+    if digits_width(plain) <= width { return plain.clone() }
+    let most = umin(uc.style.precision.to_u64(), width)
+    let p = most
+    while p >= 1 {
+        for scientific in [false, true] {
+            let text = compact_in_radix(x, radix, p.to_u32(), scientific, mut uc.ctx)?
+            if digits_width(text) <= width { return text }
+        }
+        p -= 1
+    }
+    compact_in_radix(x, radix, 1, true, mut uc.ctx)?
+}
+
+/// The columns of a number in another base that count against a width: all but its base
+/// prefix (`0x`, `16'`).
+priv fn digits_width(text: str) -> u64 {
+    let unsigned: str = if text.starts_with("-") { text[1..].clone() } else { text.clone() }
+    let prefix: u64 = if unsigned.starts_with("0x") || unsigned.starts_with("0o") || unsigned.starts_with("0b") {
+        2
+    } else if (try std.text.split_once(unsigned, "'")) is .Ok(pair) {
+        char_len(pair.before) + 1
+    } else {
+        0
+    }
+    text_width(text) - prefix
+}

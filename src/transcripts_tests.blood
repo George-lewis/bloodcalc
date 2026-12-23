@@ -1,0 +1,33 @@
+namespace bloodcalc
+
+test "parse_steps handles continuation and multi-line output" {
+    let steps = parse_steps(["> #f $$a = {", "...     $$a", "... }", "[ #f($$a) = { $$a } ]", "> 1/0", "error: division by zero", "  1/0", "  ^^^"])
+    assert steps.len() == 2
+    assert steps[0].input == "#f $$a = {\n    $$a\n}"
+    assert steps[0].expected == "[ #f($$a) = { $$a } ]"
+    assert steps[1].expected == "error: division by zero\n  1/0\n  ^^^"
+}
+
+test "readme sections and skipped blocks" {
+    let md = "## Basics\n\n```\n> 1 + 1\n[ 1 + 1 ] => 2\n```\n\n<!-- not tested -->\n```\n> :load f\n```\n\n```\n> 2\n[ 2 ] => 2\n```\n"
+    let ids: Vec<str> = []
+    for t in extract("README.md", md, false) { ids.push(t.id.clone()) }
+    assert std.text.join(ids, "|") == "README.md §\"Basics\" #1|README.md §\"Basics\" #2"
+}
+
+test "spec transcripts" {
+    provide { std.sys.Host } {
+        let all = all_transcripts("spec")?
+        let failures: Vec<str> = []
+        let passed: u64 = 0
+        for t in all {
+            match run_transcript(t) {
+                .None => passed += 1
+                .Some(diff) => failures.push("FAIL ${t.id}\n$diff\n")
+            }
+        }
+        let report = "spec transcripts: ${all.len()} total, $passed passing\n${std.text.join(failures, "\n")}"
+        let _ = try std.sys.write_text("transcripts-report.txt", report)
+        assert failures.is_empty()
+    }
+}

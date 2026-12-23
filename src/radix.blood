@@ -6,7 +6,7 @@ priv const LOG2_10: f64 = 3.321928094887362
 /// A value in base `radix`: the text without `≈`, whether it is rounded, and whether rounding
 /// could not be decided (the value is then marked, §3.1.3).
 @derive(Eq, Show)
-pub struct Shown {
+pub struct RadixShown {
     pub text: str
     pub rounded: bool
     pub marked: bool
@@ -174,15 +174,15 @@ priv fn radix_exact(x: rational.Rational, radix: u32, precision: u32) -> Option<
 
 /// A value in base `radix` (spec §3.2.3): integers exactly with all their digits; other values
 /// exactly if they terminate within P significant digits, otherwise rounded to P digits.
-pub fn in_radix(x: Number, radix: u32, precision: u32, mut ctx: Ctx) -> Shown fails { NumError } {
+pub fn in_radix(x: Number, radix: u32, precision: u32, mut ctx: Ctx) -> RadixShown fails { NumError } {
     if x.is_complex() { return complex_in_radix(x, radix, precision, mut ctx)? }
     if x.value is .Rat(r) {
         if !x.marked {
-            if radix_exact(r, radix, precision) is .Some(text) { return Shown { text, rounded: false, marked: false } }
+            if radix_exact(r, radix, precision) is .Some(text) { return RadixShown { text, rounded: false, marked: false } }
         }
     }
     match radix_rounded(x, radix, precision, mut ctx)? {
-        .Some(r) => Shown { text: rounded_text(r.n, r.e, precision, radix), rounded: true, marked: r.marked }
-        .None => Shown { text: integer_text(std.bigint.BigInt.zero(), radix), rounded: true, marked: !x.is_rational() }
+        .Some(r) => RadixShown { text: rounded_text(r.n, r.e, precision, radix), rounded: true, marked: r.marked }
+        .None => RadixShown { text: integer_text(std.bigint.BigInt.zero(), radix), rounded: true, marked: !x.is_rational() }
     }
 }

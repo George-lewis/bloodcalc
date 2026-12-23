@@ -1,0 +1,146 @@
+// Plain-text output, as the program prints it without colour (spec §5.6, §6.3, §6.4). The
+// program and the transcript tests both use these functions, so the spec examples test the
+// same text that users see.
+namespace bloodcalc
+
+/// The display columns of a character: 0 for control characters and combining marks, 2 for
+/// wide characters such as CJK (spec §6.3), otherwise 1.
+pub fn char_width(c: u32) -> u64 {
+    if c < 0x20 || (c >= 0x7F && c < 0xA0) { return 0 }
+    if (c >= 0x0300 && c <= 0x036F) || (c >= 0x0483 && c <= 0x0489) || (c >= 0x0591 && c <= 0x05BD) { return 0 }
+    if (c >= 0x1AB0 && c <= 0x1AFF) || (c >= 0x1DC0 && c <= 0x1DFF) || (c >= 0x20D0 && c <= 0x20FF) { return 0 }
+    if (c >= 0x200B && c <= 0x200F) || (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0xFE20 && c <= 0xFE2F) { return 0 }
+    if c >= 0x1100 && c <= 0x115F { return 2 }
+    if c >= 0x2E80 && c <= 0xA4CF && c != 0x303F { return 2 }
+    if (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE4F) { return 2 }
+    if (c >= 0xFF00 && c <= 0xFF60) || (c >= 0xFFE0 && c <= 0xFFE6) { return 2 }
+    if (c >= 0x1F300 && c <= 0x1F64F) || (c >= 0x1F900 && c <= 0x1F9FF) || (c >= 0x20000 && c <= 0x3FFFD) { return 2 }
+    1
+}
+
+/// The display columns of text.
+pub fn text_width(s: str) -> u64 {
+    let n: u64 = 0
+    for c in chars_of(s) { n += char_width(c) }
+    n
+}
+
+/// `$r = 2`, or `_ ≈ 0.3333333333`.
+pub fn input_text(name: str, value: str) -> str {
+    if value.starts_with("≈ ") { return "$name ≈ ${value[4..].clone()}" }
+    "$name = $value"
+}
+
+/// The text printed for a successful statement (spec §5.6), without a trailing newline. Empty
+/// for `.OEmpty` and `.OCommand`. A note goes elsewhere: see `format_note`.
+pub fn format_outcome(o: Outcome) -> str {
+    match o {
+        .OValue { echo, value, settings, inputs, .. } => {
+            let out = "[ ${echo.text()} ] => $value"
+            if !settings.is_empty() { out.push("\n  with: ${settings.text()}") }
+            if !inputs.is_empty() {
+                let list: Vec<str> = []
+                for i in inputs { list.push(input_text(i.name, i.value)) }
+                out.push("\n  inputs: ${std.text.join(list, ", ")}")
+            }
+            out
+        }
+        .ODefined { echo } => "[ ${echo.text()} ]"
+        .OVariables(list) => {
+            if list.is_empty() { return "No variables" }
+            let lines: Vec<str> = []
+            for v in list { lines.push("[ $$${v.name} => ${v.value} ]") }
+            std.text.join(lines, "\n")
+        }
+        .OFunctions(list) => {
+            if list.is_empty() { return "No functions" }
+            let lines: Vec<str> = []
+            for e in list { lines.push("[ ${e.text()} ]") }
+            std.text.join(lines, "\n")
+        }
+        .OMessage(text) => text.clone()
+        _ => ""
+    }
+}
+
+/// The text of a command statement without a trailing comment.
+pub fn command_text(statement: str) -> str {
+    if (try std.text.split_once(statement, "//")) is .Ok(pair) { return std.text.trim(pair.before) }
+    std.text.trim(statement)
+}
+
+/// The output of a command, shown after the command (spec §5.6): `[ <command> ] => <output>`,
+/// or for output of several lines, `[ <command> ]` and then each line indented by two spaces.
+pub fn format_command(statement: str, output: str) -> str {
+    let command = command_text(statement)
+    if !output.contains("\n") { return "[ $command ] => $output" }
+    // Empty lines stay empty, without trailing spaces.
+    let lines: Vec<str> = []
+    for line in std.text.split(output, "\n") {
+        if line.is_empty() { lines.push("") } else { lines.push("  $line") }
+    }
+    "[ $command ]\n${std.text.join(lines, "\n")}"
+}
+
+/// The note printed after an approximately decided result (spec §6.4), such as
+/// `  note: decided by comparing 100 digits`; the program prints it on stderr.
+pub fn format_note(o: Outcome) -> Option<str> {
+    if o is .OValue { note, .. } {
+        if note is .Some(n) { return .Some("  note: $n") }
+    }
+    .None
+}
+
+/// The text printed for a failed statement (spec §6.3), without a trailing newline. If a source
+/// has several lines, only the line that holds the start of the span is shown, and the carets
+/// stop at the end of that line. Tabs are shown as one space each. For an error in a user
+/// function, the call trace follows (spec §6.2).
+pub fn format_diagnostic(d: Diagnostic, source: str) -> str {
+    let out = "error: ${d.message}"
+    if d.trace.is_empty() {
+        push_source(mut out, "", source, d.span)
+    } else {
+        // At most 8 frames: otherwise the first 3, a count, and the last 3 (spec §6.2).
+        let n = d.trace.len()
+        for i in 0..n {
+            if n > 8 && i >= 3 && i < n - 3 {
+                if i == 3 { out.push("\n  … ${n - 6} more calls …") }
+                continue
+            }
+            let frame = d.trace[i]
+            let place = if frame.function is .Some(name) { "#$name" } else { "input" }
+            let label = if i == 0 { "in $place: " } else { "called from $place: " }
+            push_source(mut out, label, frame.source, frame.span)
+        }
+    }
+    for h in d.hints { out.push("\n  hint: $h") }
+    out
+}
+
+/// Adds `  <label><line>` and the caret line under `at`.
+priv fn push_source(mut out: str, label: str, source: str, at: Span) {
+    // Find the line that holds the start of the span, and the column within it.
+    let cs = chars_of(source)
+    let line_start: u64 = 0
+    let line_end: u64 = 0
+    let position: u64 = 0
+    loop {
+        let end = position
+        while end < cs.len() && cs[end] != 0x0A { end += 1 }
+        line_start = position
+        line_end = end
+        if at.start <= end || end >= cs.len() { break }
+        position = end + 1
+    }
+    let line_len = line_end - line_start
+    let column = umin(if at.start > line_start { at.start - line_start } else { 0 }, line_len)
+    let end_col = umax(umin(if at.end > line_start { at.end - line_start } else { 0 }, line_len), column)
+    let shown: Vec<u32> = []
+    for i in line_start..line_end { shown.push(if cs[i] == 0x09 { 0x20 } else { cs[i] }) }
+    let indent: u64 = 0
+    for i in 0..column { indent += char_width(shown[i]) }
+    let width: u64 = 0
+    for i in column..end_col { width += char_width(shown[i]) }
+    out.push("\n  $label${text_of(shown, 0, shown.len())}")
+    out.push("\n  ${std.text.repeat(" ", text_width(label) + indent)}${std.text.repeat("^", umax(width, 1))}")
+}

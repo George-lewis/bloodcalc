@@ -1,0 +1,983 @@
+// The compiler and the evaluator (spec §3.3, §3.6).
+//
+// A statement or function body is compiled into a flat list of instructions. The evaluator runs
+// the list with its own value stack and call stack, so neither nested expressions nor recursive
+// user functions use the native stack (spec §3.6.4). `if`, `and` and `or` become jumps, so the
+// branch that is not taken is never evaluated (§3.3).
+//
+// Parameters and locals are resolved when compiling, by position. Session variables and
+// functions are resolved when evaluation reaches them (late binding, §3.6.2).
+namespace bloodcalc
+
+@derive(Copy, Eq)
+pub enum BinOp { BAdd, BSub, BMul, BDiv, BMod, BPow }
+
+pub enum Instr {
+    ILiteral { lit: NumberLit, at: Span }
+    IConstant(Const)
+    IParam(u64)
+    ILocal(u64)
+    /// A session variable, without `$`.
+    IGlobal { name: str, at: Span }
+    /// `@N`: the result of statement N (spec §3.5).
+    IStatementResult { n: u64, at: Span }
+    /// `_N`: an earlier result, `back` results ago (spec §3.5).
+    IPrevious { back: u64, bare: bool, at: Span }
+    ISetLocal(u64)
+    INeg(Span)
+    IBinary { op: BinOp, at: Span }
+    IFactorial(Span)
+    ICompare { op: CmpOp, at: Span }
+    /// A builtin other than `if`, `and` and `or`, with its argument count.
+    IBuiltin { f: Func, argc: u64, at: Span }
+    /// A user function call. `suggest_parens`: the call was written paren-less or bare, so an
+    /// arity error suggests parentheses.
+    ICall { name: str, argc: u64, at: Span, name_at: Span, suggest_parens: bool }
+    IJump(u64)
+    /// Pops a condition; jumps if it is false. Remembers whether the decision was approximate.
+    IJumpIfFalse { target: u64, at: Span }
+    /// Marks the value on top if the remembered decision was approximate.
+    IMarkBranch
+    /// `and`: pops the first argument. If false, pushes 0 and jumps; otherwise remembers the mark.
+    IAndFirst { target: u64, at: Span }
+    /// `or`: pops the first argument. If true, pushes 1 and jumps; otherwise remembers the mark.
+    IOrFirst { target: u64, at: Span }
+    /// Pops the second argument of `and` or `or` and pushes 0 or 1.
+    ILogicSecond(Span)
+    /// A unit word as a value.
+    IUnit(UnitRef)
+    /// A quantity literal: number × units (spec §7.3.2).
+    IQuantity { lit: NumberLit, units: Vec<UnitPow>, at: Span }
+    /// `[-]number °C` or `°F` as a whole value: a temperature in kelvin (spec §7.9).
+    ITemperature { lit: NumberLit, negative: bool, scale: UnitRef, at: Span }
+    /// `to written`, `to best`, `to base`.
+    IConvertMode(UnitDisplay)
+    /// `to [number] units` (spec §7.7); `text` is the number as the echo writes it.
+    IConvertUnits { number: Option<NumberLit>, text: str, units: Vec<UnitPow>, at: Span }
+    /// `to °C`, `to °F`.
+    IConvertTemperature { scale: UnitRef, at: Span }
+    /// `to hex`, `to oct`, `to bin`, `to dec`, `to radix N` (spec §3.2.3).
+    IConvertBase { radix: u32, at: Span }
+    /// An error found while compiling.
+    IFail { kind: Kind, message: str, at: Span }
+}
+
+/// The span a number error of an instruction is shown under.
+priv fn instr_span(i: Instr) -> Span {
+    match i {
+        .ILiteral { at, .. } | .IGlobal { at, .. } | .IStatementResult { at, .. } | .IPrevious { at, .. } => at
+        .INeg(at) | .IFactorial(at) | .ILogicSecond(at) => at
+        .IBinary { at, .. } | .ICompare { at, .. } | .IBuiltin { at, .. } | .ICall { at, .. } => at
+        .IJumpIfFalse { at, .. } | .IAndFirst { at, .. } | .IOrFirst { at, .. } => at
+        .IQuantity { at, .. } | .ITemperature { at, .. } | .IConvertUnits { at, .. } => at
+        .IConvertTemperature { at, .. } | .IConvertBase { at, .. } | .IFail { at, .. } => at
+        _ => span(0, 0)
+    }
+}
+
+/// A compiled body: a function's, or the input statement's.
+pub struct Code {
+    pub instrs: Vec<Instr>
+    pub locals: u64
+}
+
+priv struct Compiler {
+    instrs: Vec<Instr>
+    params: Vec<str>
+    /// Locals bound so far, in order.
+    locals: Vec<str>
+    offset: u64
+}
+
+/// Compiles `body`. Spans in the result are relative to `offset`, the start of the source that
+/// traces will show.
+pub fn compile_body(body: Body, params: Vec<str>, offset: u64) -> Code {
+    let c = Compiler { instrs: [], params: params.clone(), locals: [], offset }
+    for b in body.bindings {
+        c.whole(b.value)
+        let slot = c.locals.len()
+        c.locals.push(b.name.clone())
+        c.instrs.push(.ISetLocal(slot))
+    }
+    c.whole(body.result)
+    let n = c.locals.len()
+    Code { instrs: c.instrs, locals: n }
+}
+
+priv fn Compiler.at(c: Compiler, s: Span) -> Span {
+    let start = if s.start > c.offset { s.start - c.offset } else { 0 }
+    let end = if s.end > c.offset { s.end - c.offset } else { 0 }
+    span(start, end)
+}
+
+priv fn Compiler.emit(mut c: Compiler, move i: Instr) -> u64 {
+    c.instrs.push(i)
+    c.instrs.len() - 1
+}
+
+/// Points the jump at `at` to the next instruction.
+priv fn Compiler.patch(mut c: Compiler, at: u64) {
+    let target = c.instrs.len()
+    let replaced: Instr = match c.instrs[at] {
+        .IJump(_) => .IJump(target)
+        .IJumpIfFalse { at: s, .. } => .IJumpIfFalse { target, at: s }
+        .IAndFirst { at: s, .. } => .IAndFirst { target, at: s }
+        .IOrFirst { at: s, .. } => .IOrFirst { target, at: s }
+        _ => return
+    }
+    c.instrs[at] = replaced
+}
+
+/// `20 °C` or `-40 °F`: a number, its sign and the temperature scale.
+priv fn temperature_literal(e: Expr) -> Option<(NumberLit, bool, UnitRef)> {
+    let negative = false
+    let lit: Option<QuantityLit> = .None
+    if e.kind is .Prefix { op, operand } {
+        negative = op == .Minus
+        if operand.view().kind is .Quantity(q) { lit = .Some(q.clone()) }
+    } else if e.kind is .Quantity(q) {
+        lit = .Some(q.clone())
+    }
+    let .Some(q) = lit else { return .None }
+    if q.units.len() != 1 { return .None }
+    let u = q.units[0].unit.word.unit
+    if !u.is_temperature() { return .None }
+    .Some((q.number.clone(), negative, u))
+}
+
+/// The units of a quantity literal or a `to` target, with their powers; `.None` if a power is
+/// too large.
+priv fn unit_list(factors: Vec<UnitFactor>) -> Option<Vec<UnitPow>> {
+    let out: Vec<UnitPow> = []
+    for f in factors {
+        let p: i64 = 1
+        if f.power is .Some(power) {
+            let big = std.bigint.BigInt.parse(power.digits) ?? { return .None }
+            let v = big.to_i64_checked() ?? { return .None }
+            if v > 2147483647 { return .None }
+            p = if power.negative { 0 - v } else { v }
+        }
+        if f.divide { p = 0 - p }
+        out.push(UnitPow { u: f.unit.word.unit, p })
+    }
+    .Some(out)
+}
+
+priv fn power_too_large_instr(at: Span) -> Instr { .IFail { kind: .InvalidPower, message: "a unit power would be too large", at } }
+
+/// An expression that is a whole value: a binding, a body's result, or the left side of `to`.
+/// Only here may it be a temperature literal such as `20 °C` (spec §7.9).
+priv fn Compiler.whole(mut c: Compiler, e: Expr) {
+    if temperature_literal(e) is .Some(t) {
+        let at = c.at(e.span)
+        let _ = c.emit(.ITemperature { lit: t.0.clone(), negative: t.1, scale: t.2, at })
+    } else {
+        c.expr(e)
+    }
+}
+
+priv fn Compiler.expr(mut c: Compiler, e: Expr) {
+    let at = c.at(e.span)
+    match e.kind {
+        .Number(lit) => { let _ = c.emit(.ILiteral { lit: lit.clone(), at }) }
+        .Constant(k) => { let _ = c.emit(.IConstant(k)) }
+        .Variable(name) => {
+            // A parameter, then a local bound so far, then a session variable (§3.3).
+            let found: Option<Instr> = .None
+            for i in 0..c.params.len() {
+                if found.is_none() && c.params[i] == name { found = .Some(.IParam(i)) }
+            }
+            if found.is_none() {
+                let i = c.locals.len()
+                while i > 0 {
+                    i -= 1
+                    if c.locals[i] == name {
+                        found = .Some(.ILocal(i))
+                        break
+                    }
+                }
+            }
+            let instr: Instr = found ?? .IGlobal { name: name.clone(), at }
+            let _ = c.emit(instr)
+        }
+        .StatementResult(n) => { let _ = c.emit(.IStatementResult { n, at }) }
+        .Previous { back, bare } => { let _ = c.emit(.IPrevious { back, bare, at }) }
+        .Group(inner) => c.expr(inner.view())
+        .Prefix { op, operand } => {
+            c.expr(operand.view())
+            if op == .Minus { let _ = c.emit(.INeg(at)) }
+        }
+        .Factorial { operand, count } => {
+            c.expr(operand.view())
+            for _ in 0..count { let _ = c.emit(.IFactorial(at)) }
+        }
+        .PowerExpr { base, exponent, .. } => {
+            c.expr(base.view())
+            c.expr(exponent.view())
+            let _ = c.emit(.IBinary { op: .BPow, at })
+        }
+        .ChainExpr { first, rest } => {
+            c.expr(first.view())
+            let start = first.view().span.start
+            for link in rest {
+                c.expr(link.operand)
+                let op: BinOp = match link.op {
+                    .Add => .BAdd
+                    .Sub => .BSub
+                    .Mul => .BMul
+                    .Div => .BDiv
+                    .Mod => .BMod
+                }
+                // An error is shown under the chain so far: `1/0`, `2 + 1/0`.
+                let so_far = c.at(span(start, link.operand.span.end))
+                let _ = c.emit(.IBinary { op, at: so_far })
+            }
+        }
+        .CompareExpr { op, lhs, rhs, .. } => {
+            c.expr(lhs.view())
+            c.expr(rhs.view())
+            let _ = c.emit(.ICompare { op, at })
+        }
+        .CallExpr(call) => c.call(call, at)
+        .UnitOperand(u) => { let _ = c.emit(.IUnit(u.word.unit)) }
+        .Quantity(q) => {
+            let instr: Instr = match unit_list(q.units) {
+                .Some(units) => .IQuantity { lit: q.number.clone(), units, at }
+                .None => power_too_large_instr(at)
+            }
+            let _ = c.emit(instr)
+        }
+        .ConvertExpr { value, target, .. } => {
+            c.whole(value.view())
+            let instr: Instr = match target {
+                .Written => .IConvertMode(.Written)
+                .Best => .IConvertMode(.Best)
+                .Base => .IConvertMode(.Base)
+                .Hex => .IConvertBase { radix: 16, at }
+                .Oct => .IConvertBase { radix: 8, at }
+                .Bin => .IConvertBase { radix: 2, at }
+                .Dec => .IConvertBase { radix: 10, at }
+                .Radix(r) => .IConvertBase { radix: r.to_u32(), at }
+                .Units { number, units } => convert_units_instr(number, units, at)
+            }
+            let _ = c.emit(instr)
+        }
+    }
+}
+
+priv fn convert_units_instr(number: Option<NumberLit>, units: Vec<UnitFactor>, at: Span) -> Instr {
+    if units.len() == 1 {
+        let u = units[0].unit.word.unit
+        if u.is_temperature() { return .IConvertTemperature { scale: u, at } }
+    }
+    let .Some(list) = unit_list(units) else { return power_too_large_instr(at) }
+    let text = if number is .Some(n) { literal_text(n) } else { "" }
+    .IConvertUnits { number: number.clone(), text, units: list, at }
+}
+
+priv fn Compiler.call(mut c: Compiler, call: Call, at: Span) {
+    match call.callee {
+        .Builtin(f) => {
+            if f == .If {
+                // c; JumpIfFalse else; a; Jump end; else: b; end: MarkBranch
+                c.expr(call.args[0])
+                let to_else = c.emit(.IJumpIfFalse { target: 0, at })
+                c.expr(call.args[1])
+                let to_end = c.emit(.IJump(0))
+                c.patch(to_else)
+                c.expr(call.args[2])
+                c.patch(to_end)
+                let _ = c.emit(.IMarkBranch)
+            } else if f == .And || f == .Or {
+                c.expr(call.args[0])
+                let first: Instr = if f == .And { .IAndFirst { target: 0, at } } else { .IOrFirst { target: 0, at } }
+                let to_end = c.emit(first)
+                c.expr(call.args[1])
+                let _ = c.emit(.ILogicSecond(at))
+                c.patch(to_end)
+            } else {
+                for a in call.args { c.expr(a) }
+                let _ = c.emit(.IBuiltin { f, argc: call.args.len(), at })
+            }
+        }
+        .User(name) => {
+            for a in call.args { c.expr(a) }
+            let name_at = c.at(call.callee_span)
+            let _ = c.emit(.ICall { name: name.clone(), argc: call.args.len(), at, name_at, suggest_parens: call.style != .Parens })
+        }
+    }
+}
+
+// ---- the session environment ----
+
+/// A user function (spec §3.6.1).
+pub struct Function {
+    pub name: str
+    pub params: Vec<str>
+    pub code: Code
+    /// The body as written, for traces (spec §6.2).
+    pub source: str
+    /// The echo of the definition, for the function list (spec §5.6).
+    pub echo: Rendered
+}
+
+pub struct Var {
+    pub name: str
+    pub value: Quantity
+}
+
+pub struct Kept {
+    pub statement: u64
+    pub value: Quantity
+}
+
+/// Variables and functions, sorted by name in code point order (spec §3.7), and the latest
+/// results with the numbers of their statements, oldest first (spec §3.5).
+pub struct Env {
+    pub vars: Vec<Var>
+    pub funcs: Vec<Function>
+    pub results: Vec<Kept>
+}
+
+pub fn Env.empty() -> Env { Env { vars: [], funcs: [], results: [] } }
+
+/// How many results `_N` can reach back (spec §3.5).
+pub const MAX_RESULTS: u64 = 1000
+
+pub fn Env.var_index(e: Env, name: str) -> Option<u64> {
+    for i in 0..e.vars.len() {
+        if e.vars[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Env.func_index(e: Env, name: str) -> Option<u64> {
+    for i in 0..e.funcs.len() {
+        if e.funcs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Env.set_var(mut e: Env, name: str, value: Quantity) {
+    if e.var_index(name) is .Some(i) {
+        e.vars[i] = Var { name: name.clone(), value: value.clone() }
+        return
+    }
+    let at = e.vars.len()
+    for i in 0..e.vars.len() {
+        if name < e.vars[i].name {
+            at = i
+            break
+        }
+    }
+    let _ = try e.vars.insert(at, Var { name: name.clone(), value: value.clone() })
+}
+
+pub fn Env.set_func(mut e: Env, move f: Function) {
+    if e.func_index(f.name) is .Some(i) {
+        e.funcs[i] = f
+        return
+    }
+    let at = e.funcs.len()
+    for i in 0..e.funcs.len() {
+        if f.name < e.funcs[i].name {
+            at = i
+            break
+        }
+    }
+    let _ = try e.funcs.insert(at, f)
+}
+
+/// Sets `$ans` to the result of statement `number`, and keeps it for `_N` and `@N` (spec §3.5).
+pub fn Env.set_ans(mut e: Env, number: u64, value: Quantity) {
+    if e.results.len() == MAX_RESULTS { let _ = try e.results.remove(0) }
+    e.results.push(Kept { statement: number, value: value.clone() })
+    e.set_var("ans", value)
+}
+
+// ---- the evaluator ----
+
+/// An active body: the input statement (`func` is `.None`), or a user function call.
+priv struct Activation {
+    func: Option<u64>
+    pc: u64
+    params: Vec<Quantity>
+    locals: Vec<Option<Quantity>>
+    /// Where this call is, in the caller's source.
+    call_at: Span
+}
+
+/// The facts about the session that evaluation reads besides the environment.
+pub struct RunInfo {
+    pub max_depth: u64
+    /// The number of the statement that is running (spec §3.5).
+    pub statement: u64
+    /// The number of the last `:reset`, or 0.
+    pub cleared: u64
+    pub show_inputs: bool
+}
+
+pub struct Input {
+    pub name: str
+    pub value: Quantity
+}
+
+priv struct Machine {
+    frames: Vec<Activation>
+    stack: Vec<Quantity>
+    marks: Vec<bool>
+    /// With `show_inputs`, the values the input statement read from the session, each name once,
+    /// in the order first read (spec §5.6). Reads inside called functions are not kept.
+    inputs: Vec<Input>
+    recording: bool
+}
+
+/// The diagnostic for a number error (spec §6.1).
+pub fn number_diagnostic(e: NumError, at: Span) -> Diagnostic {
+    let d = diag(.Domain, e.message, at)
+    match e.kind {
+        .SizeLimit => diag(.SizeLimit, e.message, at).hint(":set exact_bits, or --exact-bits, to raise the limit")
+        .Domain => if e.note is .Some(n) { d.hint(n) } else { d }
+        .NotReal => {
+            let r = if e.note is .Some(n) { d.hint(n) } else { d }
+            r.hint(":set complex on, or with complex on, for a complex result")
+        }
+        .Undecidable => diag(.Undecidable, e.message, at).hint(":set compare tolerant, or --compare tolerant, to accept an approximate decision")
+        .Interrupted => diag(.Interrupted, e.message, at)
+        .TooComplexKind => diag(.TooComplex, e.message, at).hint("simplify the expression, or use fewer nested steps")
+    }
+}
+
+priv fn plural_word(n: u64, word: str) -> str { if n == 1 { "$n $word" } else { "$n ${word}s" } }
+
+/// The value of a number literal (spec §2.2.2), checked against the size limit.
+pub fn literal_value(lit: NumberLit, mut ctx: Ctx) -> Number fails { NumError } {
+    match lit {
+        .Decimal { int, frac, exponent } => {
+            let e = if exponent.is_empty() { bigu(0) } else { std.bigint.BigInt.parse(exponent) ?? bigu(0) }
+            let e2 = e.sub(bigu(frac.len()))
+            num_decimal("$int$frac", e2, mut ctx)?
+        }
+        .Based { radix, int, frac, .. } => num_based(radix.to_u32(), int, frac, mut ctx)?
+    }
+}
+
+priv fn pop(mut stack: Vec<Quantity>) -> Quantity { stack.pop() ?? quantity_plain(num_zero()) }
+
+/// The last `n` values of the stack, in order.
+priv fn pop_n(mut stack: Vec<Quantity>, n: u64) -> Vec<Quantity> {
+    let start = if stack.len() > n { stack.len() - n } else { 0 }
+    let out: Vec<Quantity> = []
+    for i in start..stack.len() { out.push(stack[i].clone()) }
+    while stack.len() > start { let _ = try stack.pop() }
+    out
+}
+
+/// `_` or `_N`: the result `back` results ago, 1 for the last (spec §3.5).
+priv fn previous_value(env: Env, back: u64, bare: bool, at: Span) -> Quantity fails { Diagnostic } {
+    let n = env.results.len()
+    if back >= 1 && back <= n { return env.results[n - back].value.clone() }
+    let name = previous_name(back, bare)
+    let hint = if back == 0 {
+        "`_1`, or `_`, is the last result"
+    } else if n == 0 {
+        "no result yet"
+    } else if n == MAX_RESULTS {
+        "only the last $MAX_RESULTS results are kept"
+    } else if n == 1 {
+        "there is only 1 result so far"
+    } else {
+        "there are only $n results so far"
+    }
+    fail diag(.UnknownVariable, "no result `$name`", at).hint(hint)
+}
+
+/// `@N`: the result of statement N (spec §3.5).
+priv fn statement_value(env: Env, n: u64, info: RunInfo, at: Span) -> Quantity fails { Diagnostic } {
+    for k in env.results {
+        if k.statement == n { return k.value.clone() }
+    }
+    let hint = if n == 0 {
+        "statements are numbered from 1"
+    } else if n >= info.statement {
+        "this is statement ${info.statement}"
+    } else if n < info.cleared {
+        "`:reset` at statement ${info.cleared} forgot it"
+    } else if env.results.len() == MAX_RESULTS && n < env.results[0].statement {
+        "only the last $MAX_RESULTS results are kept"
+    } else {
+        "statement $n has no result"
+    }
+    fail diag(.UnknownVariable, "no result `@$n`", at).hint(hint)
+}
+
+/// Keeps a value that the input statement read from the session (spec §5.6).
+priv fn record(mut m: Machine, name: str, value: Quantity) {
+    if !m.recording { return }
+    if m.frames[m.frames.len() - 1].func.is_some() { return }
+    for i in m.inputs {
+        if i.name == name { return }
+    }
+    m.inputs.push(Input { name: name.clone(), value: value.clone() })
+}
+
+/// Evaluates the input statement's code. Returns the value and, with `show_inputs`, the values
+/// it read from the session.
+pub fn vm_run(env: Env, mut uc: UnitCtx, mut rng: ChaCha, input: Code, source: str, info: RunInfo) -> (Quantity, Vec<Input>) fails { Diagnostic } {
+    let locals: Vec<Option<Quantity>> = []
+    for _ in 0..input.locals { locals.push(.None) }
+    let m = Machine {
+        frames: [Activation { func: .None, pc: 0, params: [], locals, call_at: span(0, 0) }]
+        stack: []
+        marks: []
+        inputs: []
+        recording: info.show_inputs
+    }
+    loop {
+        let top = m.frames.len() - 1
+        let pc = m.frames[top].pc
+        let fetched: Option<Instr> = match m.frames[top].func {
+            .Some(fi) => if pc < env.funcs[fi].code.instrs.len() { .Some(env.funcs[fi].code.instrs[pc].clone()) } else { .None }
+            .None => if pc < input.instrs.len() { .Some(input.instrs[pc].clone()) } else { .None }
+        }
+        let .Some(instr) = fetched else {
+            // The body is done: its result is on top of the stack.
+            let _ = try m.frames.pop()
+            if m.frames.is_empty() {
+                let .Some(v) = (try m.stack.pop()).ok() else { fail diag(.Domain, "empty result", span(0, 0)) }
+                return (v, m.inputs)
+            }
+            continue
+        }
+        m.frames[top].pc = pc + 1
+        let at = instr_span(instr)
+        let failure: Option<Diagnostic> = try {
+            step(instr, env, mut uc, mut rng, mut m, info, source)?
+            .None
+        } catch {
+            NumError { kind, message, note } => .Some(number_diagnostic(NumError { kind, message: message.clone(), note: note.clone() }, at))
+            UnitError { kind, message, hints } => .Some(Diagnostic { kind, message: message.clone(), span: at, hints: hints.clone(), trace: [] })
+            Diagnostic { kind, message, span: s, hints, trace } => .Some(Diagnostic { kind, message: message.clone(), span: s, hints: hints.clone(), trace: trace.clone() })
+        }
+        if failure is .Some(d) { fail with_trace(d, env, m, source) }
+    }
+}
+
+/// Adds the call trace (spec §6.2) to a diagnostic raised in the innermost frame.
+priv fn with_trace(d: Diagnostic, env: Env, m: Machine, source: str) -> Diagnostic {
+    let out = d.clone()
+    if m.frames.len() <= 1 { return out }
+    let at = d.span
+    let i = m.frames.len()
+    while i > 0 {
+        i -= 1
+        let f = m.frames[i]
+        let frame = match f.func {
+            .Some(fi) => Frame { function: .Some(env.funcs[fi].name.clone()), source: env.funcs[fi].source.clone(), span: at }
+            .None => Frame { function: .None, source: source.clone(), span: at }
+        }
+        out.trace.push(frame)
+        at = f.call_at
+    }
+    out
+}
+
+priv fn unknown_variable(env: Env, name: str, at: Span) -> Diagnostic {
+    let d = diag(.UnknownVariable, "unknown variable `$$$name`", at)
+    if name == "ans" { return d.hint("no result yet") }
+    let names: Vec<str> = []
+    for v in env.vars { names.push(v.name.clone()) }
+    if closest(name, names) is .Some(s) { return d.hint("did you mean `$$$s`?") }
+    d
+}
+
+priv fn unknown_function(env: Env, name: str, at: Span) -> Diagnostic {
+    let d = diag(.UnknownFunction, "unknown function `#$name`", at)
+    let folded = fold_case(name)
+    if function(folded).is_some() {
+        // `#name` is only for user functions (spec §6.1).
+        return d.hint("`$name` is a builtin function: write it without `#`, as `$name(…)`")
+    }
+    if constant(folded).is_some() {
+        return d.hint("`$name` is a builtin constant: write it without `#`, as `$name`")
+    }
+    let names: Vec<str> = []
+    for f in env.funcs { names.push(f.name.clone()) }
+    if closest(name, names) is .Some(s) { return d.hint("did you mean `#$s`?") }
+    d
+}
+
+priv const LETTERS: [str; 26] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"]
+
+priv fn step(instr: Instr, env: Env, mut uc: UnitCtx, mut rng: ChaCha, mut m: Machine, info: RunInfo, source: str) fails { NumError, UnitError, Diagnostic } {
+    let top = m.frames.len() - 1
+    match instr {
+        .ILiteral { lit, .. } => {
+            let q = quantity_plain(literal_value(lit, mut uc.ctx)?)
+            // A based literal sets the output base (spec §3.2.3).
+            if lit is .Based { radix, .. } { q.base = .Some(radix.to_u32()) }
+            m.stack.push(q)
+        }
+        .IConstant(k) => {
+            let n: Number = match k {
+                .Pi => num_pi()
+                .Tau => num_tau()
+                .E => num_e()
+                .Phi => num_phi()?
+                .I => num_i()
+            }
+            m.stack.push(quantity_plain(n))
+        }
+        .IUnit(u) => m.stack.push(quantity_of_unit(u))
+        .IQuantity { lit, units, .. } => {
+            let n = literal_value(lit, mut uc.ctx)?
+            m.stack.push(quantity_literal(n, units, mut uc.ctx)?)
+        }
+        .ITemperature { lit, negative, scale, .. } => {
+            let t = literal_value(lit, mut uc.ctx)?
+            if negative { t = num_zero().sub(t, mut uc.ctx)? }
+            let kelvin = temperature_to_kelvin(t, scale, mut uc.ctx)?
+            let k = quantity_literal(kelvin, [UnitPow { u: unit_named("K"), p: 1 }], mut uc.ctx)?
+            m.stack.push(k.convert_temperature(scale)?)
+        }
+        .IConvertMode(mode) => {
+            let v = pop(mut m.stack)
+            m.stack.push(v.convert_mode(mode))
+        }
+        .IConvertUnits { number, text, units, .. } => {
+            let v = pop(mut m.stack)
+            let target = quantity_literal(num_one(), units, mut uc.ctx)?
+            let multiple: Option<(Number, str)> = .None
+            if number is .Some(lit) {
+                let n = literal_value(lit, mut uc.ctx)?
+                target.value = target.value.mul(n, mut uc.ctx)?
+                multiple = .Some((n, text.clone()))
+            }
+            m.stack.push(v.convert(target, multiple)?)
+        }
+        .IConvertBase { radix, at } => {
+            let v = pop(mut m.stack)
+            if !v.is_dimensionless() || !v.display.list.is_empty() {
+                fail diag(.InvalidConversion, "cannot show a value with units in another base", at)
+            }
+            v.base = .Some(radix)
+            m.stack.push(v)
+        }
+        .IConvertTemperature { scale, .. } => {
+            let v = pop(mut m.stack)
+            m.stack.push(v.convert_temperature(scale)?)
+        }
+        .IParam(i) => {
+            let v = m.frames[top].params[i].clone()
+            m.stack.push(v)
+        }
+        .ILocal(i) => {
+            let v = m.frames[top].locals[i].clone() ?? quantity_plain(num_zero())
+            m.stack.push(v)
+        }
+        .ISetLocal(i) => {
+            let v = pop(mut m.stack)
+            m.frames[top].locals[i] = .Some(v)
+        }
+        .IGlobal { name, at } => {
+            let .Some(vi) = env.var_index(name) else { fail unknown_variable(env, name, at) }
+            let v = env.vars[vi].value.clone()
+            record(mut m, "$$$name", v)
+            m.stack.push(v)
+        }
+        .IStatementResult { n, at } => {
+            let v = statement_value(env, n, info, at)?
+            record(mut m, "@$n", v)
+            m.stack.push(v)
+        }
+        .IPrevious { back, bare, at } => {
+            let v = previous_value(env, back, bare, at)?
+            record(mut m, previous_name(back, bare), v)
+            m.stack.push(v)
+        }
+        .INeg(_) => {
+            let v = pop(mut m.stack)
+            m.stack.push(v.negate(mut uc.ctx)?)
+        }
+        .IBinary { op, .. } => {
+            let b = pop(mut m.stack)
+            let a = pop(mut m.stack)
+            let r = match op {
+                .BAdd => a.qadd(b, mut uc)?
+                .BSub => a.qsub(b, mut uc)?
+                .BMul => a.product(b, false, mut uc)?
+                .BDiv => a.product(b, true, mut uc)?
+                .BMod => a.qrem(b, mut uc)?
+                .BPow => a.qpow(b, mut uc)?
+            }
+            // The base of the first operand that has one (spec §3.2.3).
+            r.base = if a.base.is_some() { a.base } else { b.base }
+            m.stack.push(r)
+        }
+        .IFactorial(_) => {
+            let v = pop(mut m.stack)
+            let n = v.needs_dimensionless("fact")?
+            let r = quantity_plain(n.factorial(mut uc.ctx)?)
+            r.base = v.base
+            m.stack.push(r)
+        }
+        .ICompare { op, .. } => {
+            let b = pop(mut m.stack)
+            let a = pop(mut m.stack)
+            let r = match op {
+                .Less => quantity_compare(a, b, [.Less], mut uc)?
+                .LessEq => quantity_compare(a, b, [.Less, .Equal], mut uc)?
+                .Greater => quantity_compare(a, b, [.Greater], mut uc)?
+                .GreaterEq => quantity_compare(a, b, [.Greater, .Equal], mut uc)?
+                .Equal => quantity_compare(a, b, [.Equal], mut uc)?
+                .NotEqual => quantity_compare(a, b, [.Less, .Greater], mut uc)?
+            }
+            m.stack.push(r)
+        }
+        .IBuiltin { f, argc, at } => {
+            let args = pop_n(mut m.stack, argc)
+            let v = builtin(f, args, at, mut uc, mut rng)?
+            // These keep the base of the first argument that has one; the others give a plain
+            // number (spec §3.2.3).
+            v.base = .None
+            if keeps_base(f) {
+                for a in args {
+                    if v.base.is_none() && a.base.is_some() { v.base = a.base }
+                }
+            }
+            m.stack.push(v)
+        }
+        .ICall { name, argc, at, name_at, suggest_parens } => {
+            let .Some(fi) = env.func_index(name) else { fail unknown_function(env, name, name_at) }
+            let wanted = env.funcs[fi].params.len()
+            if argc != wanted {
+                let d = diag(.Arity, "#$name takes ${plural_word(wanted, "argument")}, got $argc", at)
+                if suggest_parens {
+                    // Placeholders, as for builtins: ``write `#hyp(a, b)` `` (spec §6.1).
+                    let ps: Vec<str> = []
+                    for i in 0..umin(wanted, 26) { ps.push(LETTERS[i].clone()) }
+                    d = d.hint("write `#$name(${std.text.join(ps, ", ")})`")
+                }
+                fail d
+            }
+            // The input statement is not a call: `depth - 1` calls are active.
+            let depth = m.frames.len()
+            if depth > info.max_depth {
+                // Most often the recursion never stops; raising the limit is the other fix.
+                let hint = if info.max_depth < MAX_DEPTH_RANGE.1 {
+                    "check that the recursion stops; to allow deeper calls, :set max_depth, or --max-depth"
+                } else {
+                    "check that the recursion stops"
+                }
+                fail diag(.RecursionLimit, "recursion limit reached (${info.max_depth} calls deep)", at).hint(hint)
+            }
+            uc.ctx.note_call_depth(depth)
+            let params = pop_n(mut m.stack, argc)
+            let locals: Vec<Option<Quantity>> = []
+            for _ in 0..env.funcs[fi].code.locals { locals.push(.None) }
+            m.frames.push(Activation { func: .Some(fi), pc: 0, params, locals, call_at: at })
+        }
+        .IJump(target) => m.frames[top].pc = target
+        .IJumpIfFalse { target, .. } => {
+            let c = pop(mut m.stack)
+            let (truth, mark) = c.value.truth(mut uc.ctx)?
+            m.marks.push(mark)
+            if !truth { m.frames[top].pc = target }
+        }
+        .IMarkBranch => {
+            let mark = m.marks.pop() ?? false
+            let v = pop(mut m.stack)
+            v.value = v.value.clone().marked_if(mark)
+            m.stack.push(v)
+        }
+        .IAndFirst { target, .. } => logic_first(true, target, mut m, mut uc)?
+        .IOrFirst { target, .. } => logic_first(false, target, mut m, mut uc)?
+        .ILogicSecond(_) => {
+            let b = pop(mut m.stack)
+            let (truth, mark) = b.value.truth(mut uc.ctx)?
+            let first = m.marks.pop() ?? false
+            let v: i64 = if truth { 1 } else { 0 }
+            m.stack.push(quantity_plain(num_int(v).marked_if(mark || first)))
+        }
+        .IFail { kind, message, at } => fail diag(kind, message, at)
+    }
+}
+
+priv fn logic_first(is_and: bool, target: u64, mut m: Machine, mut uc: UnitCtx) fails { NumError } {
+    let a = pop(mut m.stack)
+    let (truth, mark) = a.value.truth(mut uc.ctx)?
+    if truth == is_and {
+        m.marks.push(mark)
+    } else {
+        let v: i64 = if truth { 1 } else { 0 }
+        m.stack.push(quantity_plain(num_int(v).marked_if(mark)))
+        let top = m.frames.len() - 1
+        m.frames[top].pc = target
+    }
+}
+
+priv fn keeps_base(f: Func) -> bool {
+    match f {
+        .Abs | .Max | .Min | .Hypot | .Floor | .Ceil | .Trunc | .Round | .Randi | .Randf => true
+        .Band | .Bor | .Bxor | .Bnot | .Shl | .Shr | .Re | .Im | .Conj => true
+        _ => false
+    }
+}
+
+/// A builtin of one dimensionless argument.
+priv fn apply_one(f: Func, x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    match f {
+        .Exp => x.exp(mut ctx)?
+        .Ln => x.ln(mut ctx)?
+        .Log => x.log10(mut ctx)?
+        .Log2 => x.log2(mut ctx)?
+        .Sin => x.sin(mut ctx)?
+        .Cos => x.cos(mut ctx)?
+        .Tan => x.tan(mut ctx)?
+        .Asin => x.asin(mut ctx)?
+        .Acos => x.acos(mut ctx)?
+        .Atan => x.atan(mut ctx)?
+        .Sinh => x.sinh(mut ctx)?
+        .Cosh => x.cosh(mut ctx)?
+        .Tanh => x.tanh(mut ctx)?
+        .Fact => x.factorial(mut ctx)?
+        _ => x.cis(mut ctx)?
+    }
+}
+
+priv fn builtin(f: Func, args: Vec<Quantity>, at: Span, mut uc: UnitCtx, mut rng: ChaCha) -> Quantity fails { NumError, UnitError, Diagnostic } {
+    let name = f.name()
+    match f {
+        .Not => {
+            let (truth, mark) = args[0].value.truth(mut uc.ctx)?
+            let v: i64 = if truth { 0 } else { 1 }
+            quantity_plain(num_int(v).marked_if(mark))
+        }
+        .Sqrt => args[0].root(2, mut uc)?
+        .Cbrt => args[0].root(3, mut uc)?
+        .Exp | .Ln | .Log | .Log2 | .Sin | .Cos | .Tan | .Asin | .Acos | .Atan | .Sinh | .Cosh | .Tanh | .Fact | .Cis => {
+            let x = args[0].needs_dimensionless(name)?
+            quantity_plain(apply_one(f, x, mut uc.ctx)?)
+        }
+        .Hypot => args[0].qhypot(args[1], mut uc)?
+        .Atan2 => {
+            let y = args[0].needs_dimensionless(name)?
+            let x = args[1].needs_dimensionless(name)?
+            quantity_plain(num_atan2(y, x, mut uc.ctx)?)
+        }
+        .Abs => args[0].qabs(mut uc.ctx)?
+        .Floor => args[0].round_with(.RFloor, mut uc)?
+        .Ceil => args[0].round_with(.RCeil, mut uc)?
+        .Trunc => args[0].round_with(.RTrunc, mut uc)?
+        .Round => args[0].round_with(.RRound, mut uc)?
+        .Sign => quantity_plain(args[0].value.signum(mut uc.ctx)?)
+        .Max => quantity_extreme(args, .Greater, name, mut uc)?
+        .Min => quantity_extreme(args, .Less, name, mut uc)?
+        .Randf => randf(args[0], args[1], at, mut uc, mut rng)?
+        .Randi => randi(args[0], args[1], at, mut uc, mut rng)?
+        .Band | .Bor | .Bxor | .Bnot | .Shl | .Shr => {
+            let values: Vec<Number> = []
+            for a in args { values.push(a.needs_dimensionless(name)?) }
+            quantity_plain(bitwise(f, values, at, mut uc.ctx)?)
+        }
+        // Complex numbers (spec §4.2.6): the parts keep the units; the angle does not.
+        .Re => args[0].with_value(args[0].value.re())
+        .Im => args[0].with_value(args[0].value.im())
+        .Conj => args[0].with_value(args[0].value.conj()?)
+        .Arg => quantity_plain(args[0].value.arg(mut uc.ctx)?)
+        // Compiled to jumps.
+        .If | .And | .Or => quantity_plain(num_zero())
+    }
+}
+
+priv fn range_error(name: str, a: Quantity, b: Quantity, mut ctx: Ctx, at: Span) -> Diagnostic {
+    diag(.Domain, "$name needs a non-empty range, got [${brief_quantity(a, mut ctx)}, ${brief_quantity(b, mut ctx)}]", at)
+}
+
+/// A uniform integer in [0, n), n > 0.
+priv fn below(mut rng: ChaCha, n: std.bigint.BigInt) -> std.bigint.BigInt {
+    let bits = n.bit_len()
+    loop {
+        let r = bigu(0)
+        let have: u64 = 0
+        while have < bits {
+            r = r.shl(64).add(bigu(rng.next_u64()))
+            have += 64
+        }
+        let r2 = r.shr(have - bits)
+        if r2 < n { break r2 }
+    }
+}
+
+/// a + (b − a)·k/2^64, k uniform in [0, 2^64] (spec §4.2.5); equal dimensions, the display of
+/// `a` (spec §7.6).
+priv fn randf(a: Quantity, b: Quantity, at: Span, mut uc: UnitCtx, mut rng: ChaCha) -> Quantity fails { NumError, UnitError, Diagnostic } {
+    let c = quantity_compare(a, b, [.Greater], mut uc)?.value
+    if c.as_rational() is .Some(r) {
+        if r.is_one() { fail range_error("randf", a, b, mut uc.ctx, at) }
+    }
+    let two64 = bigu(1).shl(64)
+    let k = below(mut rng, two64.add(bigu(1)))
+    let fraction = num_rational(q_new(k, two64))
+    let width = b.value.sub(a.value, mut uc.ctx)?
+    let v = a.value.add(width.mul(fraction, mut uc.ctx)?, mut uc.ctx)?
+    a.with_value(v.marked_if(c.marked))
+}
+
+/// A uniform integer in [⌈a⌉, ⌊b⌋] in the display unit of `a` (spec §4.2.5, §7.6).
+priv fn randi(a: Quantity, b: Quantity, at: Span, mut uc: UnitCtx, mut rng: ChaCha) -> Quantity fails { NumError, UnitError, Diagnostic } {
+    same_dimension(a, b, "randi", mut uc)?
+    let shown = a.shown(mut uc)?
+    let lo = a.in_shown(shown, mut uc.ctx)?.ceil(mut uc.ctx)?
+    let hi = b.in_shown(shown, mut uc.ctx)?.floor(mut uc.ctx)?
+    let mark = lo.marked || hi.marked
+    let l = if lo.as_rational() is .Some(r) { r.num() } else { bigu(0) }
+    let h = if hi.as_rational() is .Some(r) { r.num() } else { bigu(0) }
+    if h < l { fail range_error("randi", a, b, mut uc.ctx, at) }
+    let n = h.sub(l).add(bigu(1))
+    let v = num_big(below(mut rng, n).add(l)).marked_if(mark)
+    a.with_shown(v, shown, mut uc.ctx)?
+}
+
+/// The bitwise functions on integers of any size (spec §4.2.6).
+priv fn bitwise(f: Func, args: Vec<Number>, at: Span, mut ctx: Ctx) -> Number fails { NumError, Diagnostic } {
+    let name = f.name()
+    let mark = false
+    let values: Vec<std.bigint.BigInt> = []
+    for arg in args {
+        match decide_integer(arg, mut ctx)? {
+            .Some(pair) => {
+                mark = mark || pair.1 || arg.marked
+                values.push(pair.0.clone())
+            }
+            .None => fail diag(.Domain, "$name needs integers, got ${brief(arg, mut ctx)}", at)
+        }
+    }
+    let r = values[0].clone()
+    match f {
+        .Band => { for i in 1..values.len() { r = r.bit_and(values[i]) } }
+        .Bor => { for i in 1..values.len() { r = r.bit_or(values[i]) } }
+        .Bxor => { for i in 1..values.len() { r = r.bit_xor(values[i]) } }
+        .Bnot => r = values[0].neg().sub(bigu(1))
+        _ => {
+            if values[1].is_neg() {
+                fail diag(.Domain, "$name needs a non-negative shift, got ${values[1].to_str()}", at)
+            }
+            let n = values[1].to_u64_checked() ?? 18446744073709551615
+            if f == .Shl {
+                if !values[0].is_zero() {
+                    let len = values[0].bit_len()
+                    let bits = if n > 18446744073709551615 - len { 18446744073709551615 } else { len + n }
+                    if bits > ctx.exact_bits { fail size_limit(ctx.exact_bits) }
+                    ctx.note_exact_size(bits)
+                    r = values[0].shl(n)
+                }
+            } else if n >= values[0].bit_len() {
+                r = if values[0].is_neg() { bigu(0).sub(bigu(1)) } else { bigu(0) }
+            } else {
+                r = values[0].shr(n)
+            }
+        }
+    }
+    num_big(r).marked_if(mark)
+}

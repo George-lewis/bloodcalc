@@ -344,7 +344,7 @@ pub fn complex_brief(x: Number, mut ctx: Ctx) -> str {
 }
 
 /// Each part in another base (spec §3.10.4): `0x3 + 0x4 i`.
-pub fn complex_in_radix(x: Number, radix: u32, precision: u32, mut ctx: Ctx) -> Shown fails { NumError } {
+pub fn complex_in_radix(x: Number, radix: u32, precision: u32, mut ctx: Ctx) -> RadixShown fails { NumError } {
     let (re, im) = x.re_im()
     let i = in_radix(im, radix, precision, mut ctx)?
     // `i`, not `0x1 i`.
@@ -352,10 +352,10 @@ pub fn complex_in_radix(x: Number, radix: u32, precision: u32, mut ctx: Ctx) -> 
         if unit.abs().is_one() { i.text = if unit.is_neg() { "-1" } else { "1" } }
     }
     if exact_zero(re) {
-        return Shown { text: rectangular(.None, i.text), rounded: i.rounded, marked: i.marked }
+        return RadixShown { text: rectangular(.None, i.text), rounded: i.rounded, marked: i.marked }
     }
     let r = in_radix(re, radix, precision, mut ctx)?
-    Shown { text: rectangular(.Some(r.text.clone()), i.text), rounded: i.rounded || r.rounded, marked: i.marked || r.marked }
+    RadixShown { text: rectangular(.Some(r.text.clone()), i.text), rounded: i.rounded || r.rounded, marked: i.marked || r.marked }
 }
 
 /// Both parts rounded to `precision` digits in another base.
