@@ -1,0 +1,52 @@
+namespace bloodcalc
+
+priv fn sym(word: str) -> str {
+    let .Some(w) = lookup_unit_word(word) else { return "none" }
+    let u = UNITS[w.unit.unit].symbols[0]
+    if w.unit.has_prefix() { "${PREFIXES[w.unit.prefix].symbols[0]}+$u" } else { u.clone() }
+}
+
+test "unit lookup examples from the spec" {
+    assert sym("mA") == "m+A"
+    assert sym("MA") == "M+A"
+    assert sym("pa") == "none"
+    assert sym("Pa") == "Pa"
+    assert sym("h") == "h"
+    assert sym("d") == "d"
+    assert sym("cd") == "cd"
+    assert sym("min") == "min"
+    assert sym("ft") == "ft"
+    assert sym("Meters") == "m"
+    assert sym("HOURS") == "h"
+    assert sym("kiloSeconds") == "k+s"
+    assert sym("microseconds") == "µ+s"
+    assert sym("km") == "k+m"
+    assert sym("µs") == "µ+s"
+    assert sym("μs") == "µ+s"
+    assert sym("us") == "µ+s"
+    assert sym("kWh") == "k+Wh"
+    assert sym("GiB") == "Gi+B"
+    assert sym("kΩ") == "k+Ω"
+    assert sym("k\u{2126}") == "k+Ω"
+    assert sym("kohm") == "k+Ω"
+    assert sym("kiloohms") == "k+Ω"
+    assert sym("dB") == "none"
+    assert sym("mB") == "none"
+    assert sym("kB") == "k+B"
+    assert sym("Kim") == "none"
+    assert sym("kmin") == "none"
+    assert sym("degC") == "°C"
+    assert sym("Celsius") == "°C"
+    assert sym("deg") == "°"
+}
+
+test "common prefixed units are written with primary symbols" {
+    for s in COMMON_PREFIXED {
+        let .Some(w) = lookup_unit_word(s) else { assert false; return }
+        assert w.unit.symbol() == s
+        assert w.unit.has_prefix()
+    }
+    let .Some(ks) = lookup_unit_word("ks") else { assert false; return }
+    assert !ks.unit.shown_as_symbol()
+    assert ks.unit.long_name(true) == .Some("kiloseconds")
+}

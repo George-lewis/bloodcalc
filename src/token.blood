@@ -1,0 +1,66 @@
+// Tokens (spec §2.2).
+namespace bloodcalc
+
+/// A number literal, as written. Its exact value is computed when it is evaluated.
+@derive(Eq, Show)
+pub enum NumberLit {
+    /// `digits [. digits] [e exponent]`, with `_` removed. The exponent has a leading `-` if
+    /// negative and is empty if there is none; it may be very long (spec §2.2.2).
+    Decimal { int: str, frac: str, exponent: str }
+    /// `0x…`, `0o…`, `0b…` (`prefix`) or `R'…`, with `_` removed and lowercase digits.
+    /// `written` is the literal as written, without `_`, for the echo (spec §2.2.2).
+    Based { radix: u64, int: str, frac: str, prefix: bool, written: str }
+}
+
+@derive(Eq, Show)
+pub enum TokenKind {
+    Number(NumberLit)
+    /// `$name`; the name without the sigil.
+    Variable(str)
+    /// `#name`; the name without the sigil.
+    Function(str)
+    /// A `$` not followed by an identifier.
+    Dollar
+    /// A `#` not followed by an identifier.
+    Hash
+    KeywordTok(Keyword)
+    /// A word operator such as `plus` (always infix, spec §4.1).
+    WordOp(Op)
+    /// A symbol operator such as `+` or `**`.
+    OpTok(Op)
+    /// A builtin function name, including `√`.
+    Builtin(Func)
+    Constant(Const)
+    /// A unit word or unit symbol (`km`, `°`, `°C`, `hours`).
+    Unit(UnitWord)
+    /// `_` or `_N`: the result `back` results ago, 1 for the last (spec §3.5).
+    Previous { back: u64, bare: bool }
+    /// `@N`: the result of statement N (spec §3.5).
+    StatementResult(u64)
+    /// Any other word. The parser reports it (spec §2.2.4).
+    Word(str)
+    LParen
+    RParen
+    Comma
+    Assign
+    Colon
+    LBrace
+    RBrace
+    Semicolon
+    /// `->`, the same as `to` (spec §7.4).
+    Arrow
+    /// `·` or `⋅`: a unit product inside a quantity literal, otherwise `×` (spec §7.4).
+    Dot
+    /// A superscript power such as `²` or `⁻¹` (spec §7.3.3), with ASCII digits.
+    Superscript { negative: bool, digits: str }
+    /// A line break. It only matters inside a block (spec §2.1).
+    Newline
+    /// A lexical error, reported when the parser reaches it (spec §6.1).
+    Error(Diagnostic)
+}
+
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub span: Span
+}

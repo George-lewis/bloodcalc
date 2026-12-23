@@ -1,0 +1,424 @@
+// The lexer (spec §2.1–§2.2, §7.3.3, §7.4). It is context-free: a word is classified from
+// fixed tables, and the only look-ahead past a token is the `min` rule (spec §2.2.4).
+namespace bloodcalc
+
+/// Statements longer than this are rejected (spec §2.6).
+pub const MAX_INPUT_BYTES: u64 = 65_536
+
+priv struct Lexer {
+    chars: Vec<u32>
+    pos: u64
+    tokens: Vec<Token>
+}
+
+/// Turns a statement into tokens. Never fails: lexical errors become `Error` tokens, and
+/// lexing goes on after them.
+pub fn lex(source: str) -> Vec<Token> {
+    let chars = chars_of(source)
+    if source.len() > MAX_INPUT_BYTES {
+        let at = span(0, chars.len())
+        return [Token { kind: .Error(diag(.InputTooLong, "input is longer than 64 KiB", at)), span: at }]
+    }
+    let lx = Lexer { chars, pos: 0, tokens: [] }
+    lex_run(mut lx)
+    lx.tokens
+}
+
+/// The number of `{` in `input` that are not closed. Comments are skipped.
+pub fn open_blocks(input: str) -> u64 {
+    let depth: u64 = 0
+    for t in lex(input) {
+        match t.kind {
+            .LBrace => depth += 1
+            .RBrace => if depth > 0 { depth -= 1 }
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// True while `input` has a `{` that is not closed (spec §2.1).
+pub fn is_incomplete(input: str) -> bool { open_blocks(input) > 0 }
+
+/// For `_`, 1; for `_N` with ASCII digits N, N (as large as fits). Otherwise `.None`.
+priv fn previous_result(word: str) -> Option<u64> {
+    if word.len() == 0 || word.byte(0) != '_' { return .None }
+    let digits: view str = word[1..]
+    if digits.len() == 0 { return .Some(1) }
+    if !all_digits(digits) { return .None }
+    .Some(std.num.parse_u64(digits) ?? 18_446_744_073_709_551_615)
+}
+
+priv fn superscript_digit(c: u32) -> u32 {
+    match c {
+        0x2070 => '0'
+        0xB9 => '1'
+        0xB2 => '2'
+        0xB3 => '3'
+        0x2074 => '4'
+        0x2075 => '5'
+        0x2076 => '6'
+        0x2077 => '7'
+        0x2078 => '8'
+        0x2079 => '9'
+        _ => NO_CHAR
+    }
+}
+
+/// `digits = digit { [ "_" ] digit }` over `s[from..to]`, for digits in `radix`.
+priv fn valid_digits(s: [u32], from: u64, to: u64, radix: u64) -> bool {
+    if from >= to { return false }
+    if s[from] == '_' || s[to - 1] == '_' { return false }
+    for i in from..to {
+        let c = s[i]
+        if c == '_' {
+            if i + 1 < to && s[i + 1] == '_' { return false }
+        } else if digit_value(c) >= radix {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_underscores(s: [u32], from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to {
+        if s[i] != '_' { out.push_scalar(s[i]) }
+    }
+    out
+}
+
+priv fn Lexer.peek(l: Lexer, offset: u64) -> u32 {
+    let i = l.pos + offset
+    if i < l.chars.len() { l.chars[i] } else { NO_CHAR }
+}
+
+priv fn Lexer.text(l: Lexer, start: u64, end: u64) -> str { text_of(l.chars, start, end) }
+
+priv fn Lexer.push(mut l: Lexer, move kind: TokenKind, start: u64) {
+    let at = span(start, l.pos)
+    l.tokens.push(Token { kind, span: at })
+}
+
+priv fn Lexer.error(mut l: Lexer, kind: Kind, move message: str, start: u64) {
+    let at = span(start, l.pos)
+    l.tokens.push(Token { kind: .Error(diag(kind, message, at)), span: at })
+}
+
+priv fn lex_run(mut l: Lexer) {
+    while l.pos < l.chars.len() {
+        let c = l.chars[l.pos]
+        let start = l.pos
+        if c == '\n' {
+            l.pos += 1
+            l.push(.Newline, start)
+        } else if is_ws(c) {
+            l.pos += 1
+        } else if c == '/' && l.peek(1) == '/' {
+            while l.pos < l.chars.len() && l.chars[l.pos] != '\n' { l.pos += 1 }
+        } else if is_digit(c) || c == '.' {
+            lex_number(mut l)
+        } else if is_ident_start(c) {
+            lex_word(mut l)
+        } else if c == '$' || c == '#' {
+            lex_sigil(mut l, c)
+        } else if c == '@' {
+            lex_statement_result(mut l)
+        } else {
+            lex_symbol(mut l, c)
+        }
+    }
+}
+
+priv fn is_number_run(c: u32) -> bool { is_digit(c) || c == '.' || c == '_' }
+
+priv fn is_based_run(c: u32) -> bool { is_ascii_alnum(c) || c == '.' || c == '_' }
+
+priv fn lex_number(mut l: Lexer) {
+    let start = l.pos
+    while l.pos < l.chars.len() && is_number_run(l.chars[l.pos]) { l.pos += 1 }
+    let run_end = l.pos
+    let next = l.peek(0)
+    if run_end == start + 1 && l.chars[start] == '0' && (next == 'x' || next == 'o' || next == 'b') {
+        lex_prefixed(mut l, start)
+        return
+    }
+    if next == '\'' {
+        lex_radix_literal(mut l, start)
+        return
+    }
+    // number = digits [ "." [ digits ] ] [ exponent ] | "." digits [ exponent ]
+    let dot: u64 = run_end
+    for i in start..run_end {
+        if l.chars[i] == '.' {
+            dot = i
+            break
+        }
+    }
+    let has_frac = dot < run_end
+    let valid = if !has_frac {
+        valid_digits(l.chars, start, run_end, 10)
+    } else if dot == start {
+        valid_digits(l.chars, dot + 1, run_end, 10)
+    } else {
+        valid_digits(l.chars, start, dot, 10) && (dot + 1 == run_end || valid_digits(l.chars, dot + 1, run_end, 10))
+    }
+    if !valid {
+        let text = l.text(start, run_end)
+        l.error(.MalformedNumber, "malformed number `$text`", start)
+        return
+    }
+    let int = strip_underscores(l.chars, start, dot)
+    let frac = if has_frac { strip_underscores(l.chars, dot + 1, run_end) } else { "" }
+    // The exponent is part of the number only if a digit follows the `e` and sign.
+    let exponent = ""
+    let e = l.peek(0)
+    if e == 'e' || e == 'E' {
+        let s1 = l.peek(1)
+        let sign_len: u64 = if s1 == '+' || s1 == '-' { 1 } else { 0 }
+        if is_digit(l.peek(1 + sign_len)) {
+            if s1 == '-' { exponent.push("-") }
+            l.pos += 1 + sign_len
+            let digits_start = l.pos
+            while l.pos < l.chars.len() && is_digit(l.chars[l.pos]) { l.pos += 1 }
+            exponent.push(l.text(digits_start, l.pos))
+        }
+    }
+    l.push(.Number(.Decimal { int, frac, exponent }), start)
+}
+
+priv fn Lexer.malformed(mut l: Lexer, start: u64) {
+    let text = l.text(start, l.pos)
+    l.error(.MalformedNumber, "malformed number `$text`", start)
+}
+
+priv fn lex_prefixed(mut l: Lexer, start: u64) {
+    let p = l.peek(0)
+    let radix: u64 = if p == 'x' { 16 } else if p == 'o' { 8 } else { 2 }
+    l.pos += 1
+    let digits_start = l.pos
+    while l.pos < l.chars.len() && is_based_run(l.chars[l.pos]) { l.pos += 1 }
+    let digits_end = l.pos
+    if !valid_digits(l.chars, digits_start, digits_end, radix) {
+        l.malformed(start)
+        return
+    }
+    let int = strip_underscores(l.chars, digits_start, digits_end).lower()
+    let written = strip_underscores(l.chars, start, digits_end)
+    l.push(.Number(.Based { radix, int, frac: "", prefix: true, written }), start)
+}
+
+priv fn lex_radix_literal(mut l: Lexer, start: u64) {
+    let radix_end = l.pos
+    l.pos += 1 // the `'`
+    let digits_start = l.pos
+    while l.pos < l.chars.len() && is_based_run(l.chars[l.pos]) { l.pos += 1 }
+    let digits_end = l.pos
+    let n = radix_end - start
+    let radix: u64 = 0
+    if n >= 1 && n <= 2 {
+        let all = true
+        for i in start..radix_end {
+            if !is_digit(l.chars[i]) { all = false }
+        }
+        if all {
+            for i in start..radix_end { radix = radix * 10 + digit_value(l.chars[i]) }
+        }
+    }
+    if radix < 2 || radix > 36 {
+        l.malformed(start)
+        return
+    }
+    let dot: u64 = digits_end
+    for i in digits_start..digits_end {
+        if l.chars[i] == '.' {
+            dot = i
+            break
+        }
+    }
+    let has_frac = dot < digits_end
+    if !valid_digits(l.chars, digits_start, dot, radix) || (has_frac && !valid_digits(l.chars, dot + 1, digits_end, radix)) {
+        l.malformed(start)
+        return
+    }
+    let int = strip_underscores(l.chars, digits_start, dot).lower()
+    let frac = if has_frac { strip_underscores(l.chars, dot + 1, digits_end).lower() } else { "" }
+    let written = strip_underscores(l.chars, start, digits_end)
+    l.push(.Number(.Based { radix, int, frac, prefix: false, written }), start)
+}
+
+priv fn lex_ident(mut l: Lexer) -> str {
+    let start = l.pos
+    l.pos += 1
+    while l.pos < l.chars.len() && is_ident_continue(l.chars[l.pos]) { l.pos += 1 }
+    l.text(start, l.pos)
+}
+
+/// The next character after spaces and tabs on this line.
+priv fn Lexer.next_on_line(l: Lexer) -> u32 {
+    for i in l.pos..l.chars.len() {
+        let c = l.chars[i]
+        if c == '\n' || !is_ws(c) { return c }
+    }
+    NO_CHAR
+}
+
+priv fn lex_word(mut l: Lexer) {
+    let start = l.pos
+    let word = lex_ident(mut l)
+    // `_` and `_N` name earlier results (spec §2.2.4, §3.5).
+    if previous_result(word) is .Some(back) {
+        let bare = word == "_"
+        l.push(.Previous { back, bare }, start)
+        return
+    }
+    // The `min` rule comes before the tables (spec §2.2.4).
+    if word == "min" && l.next_on_line() != '(' {
+        if lookup_unit_word("min") is .Some(unit) {
+            l.push(.Unit(unit), start)
+            return
+        }
+    }
+    let folded = fold_case(word)
+    let kind: TokenKind = if keyword(folded) is .Some(k) {
+        .KeywordTok(k)
+    } else if word_op(folded) is .Some(op) {
+        .WordOp(op)
+    } else if function(folded) is .Some(f) {
+        .Builtin(f)
+    } else if constant(folded) is .Some(c) {
+        .Constant(c)
+    } else if lookup_unit_word(word) is .Some(unit) {
+        .Unit(unit)
+    } else {
+        .Word(word)
+    }
+    l.push(kind, start)
+}
+
+priv fn lex_sigil(mut l: Lexer, sigil: u32) {
+    let start = l.pos
+    l.pos += 1
+    if l.pos < l.chars.len() && is_ident_start(l.chars[l.pos]) {
+        let name = lex_ident(mut l)
+        if sigil == '$' { l.push(.Variable(name), start) } else { l.push(.Function(name), start) }
+    } else if sigil == '$' {
+        l.push(.Dollar, start)
+    } else {
+        l.push(.Hash, start)
+    }
+}
+
+priv fn lex_symbol(mut l: Lexer, c: u32) {
+    let start = l.pos
+    let next = l.peek(1)
+    if c == 0xB0 {
+        // `°`, `°C`, `°F`
+        if next == 'C' || next == 'F' {
+            let symbol = char_text(c)
+            symbol.push_scalar(next)
+            if lookup_unit_word(symbol) is .Some(unit) {
+                l.pos += 2
+                l.push(.Unit(unit), start)
+                return
+            }
+        }
+        if lookup_unit_word("°") is .Some(unit) {
+            l.pos += 1
+            l.push(.Unit(unit), start)
+            return
+        }
+        lex_unexpected(mut l, start)
+        return
+    }
+    let two: Option<TokenKind> = if c == '-' && next == '>' {
+        .Some(.Arrow)
+    } else if c == '*' && next == '*' {
+        .Some(.OpTok(.Power))
+    } else if c == '<' && next == '=' {
+        .Some(.OpTok(.LessEq))
+    } else if c == '>' && next == '=' {
+        .Some(.OpTok(.GreaterEq))
+    } else if c == '=' && next == '=' {
+        .Some(.OpTok(.Equal))
+    } else if c == '!' && next == '=' {
+        .Some(.OpTok(.NotEqual))
+    } else {
+        .None
+    }
+    if two is .Some(kind) {
+        l.pos += 2
+        l.push(kind, start)
+        return
+    }
+    let one: Option<TokenKind> = match c {
+        '+' => .Some(.OpTok(.Plus))
+        '-' | 0x2212 => .Some(.OpTok(.Minus))
+        '*' | 0xD7 => .Some(.OpTok(.Times))
+        0x22C5 | 0xB7 => .Some(.Dot)
+        '/' | 0xF7 => .Some(.OpTok(.Divide))
+        '%' => .Some(.OpTok(.Modulo))
+        '^' => .Some(.OpTok(.Power))
+        '<' => .Some(.OpTok(.Less))
+        0x2264 => .Some(.OpTok(.LessEq))
+        '>' => .Some(.OpTok(.Greater))
+        0x2265 => .Some(.OpTok(.GreaterEq))
+        0x2260 => .Some(.OpTok(.NotEqual))
+        '!' => .Some(.OpTok(.Factorial))
+        0x221A => .Some(.Builtin(.Sqrt))
+        '=' => .Some(.Assign)
+        '(' => .Some(.LParen)
+        ')' => .Some(.RParen)
+        ',' => .Some(.Comma)
+        ':' => .Some(.Colon)
+        '{' => .Some(.LBrace)
+        '}' => .Some(.RBrace)
+        ';' => .Some(.Semicolon)
+        _ => .None
+    }
+    if one is .Some(kind) {
+        l.pos += 1
+        l.push(kind, start)
+        return
+    }
+    lex_superscript_or_unexpected(mut l, start)
+}
+
+priv fn lex_superscript_or_unexpected(mut l: Lexer, start: u64) {
+    let negative = l.peek(0) == 0x207B
+    let first: u64 = if negative { 1 } else { 0 }
+    if superscript_digit(l.peek(first)) == NO_CHAR {
+        lex_unexpected(mut l, start)
+        return
+    }
+    l.pos += first
+    let digits = ""
+    while l.pos < l.chars.len() && superscript_digit(l.chars[l.pos]) != NO_CHAR {
+        digits.push_scalar(superscript_digit(l.chars[l.pos]))
+        l.pos += 1
+    }
+    l.push(.Superscript { negative, digits }, start)
+}
+
+/// `@N`: the result of statement N (spec §2.2.4, §3.5).
+priv fn lex_statement_result(mut l: Lexer) {
+    let start = l.pos
+    l.pos += 1
+    while l.pos < l.chars.len() && is_ident_continue(l.chars[l.pos]) { l.pos += 1 }
+    let digits = l.text(start + 1, l.pos)
+    if all_digits(digits) {
+        let number = std.num.parse_u64(digits) ?? 18_446_744_073_709_551_615
+        l.push(.StatementResult(number), start)
+    } else if digits.is_empty() {
+        l.pos = start
+        lex_unexpected(mut l, start)
+    } else {
+        l.error(.UnexpectedCharacter, "`@$digits` is not a statement number; write `@` and digits, as `@5`", start)
+    }
+}
+
+priv fn lex_unexpected(mut l: Lexer, start: u64) {
+    l.pos += 1
+    let c = char_text(l.chars[start])
+    l.error(.UnexpectedCharacter, "unexpected character `$c`", start)
+}

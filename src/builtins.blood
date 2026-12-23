@@ -1,0 +1,230 @@
+// The builtin operator, function and constant tables (spec chapter 4).
+namespace bloodcalc
+
+/// An operator (spec §4.1).
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Plus
+    Minus
+    Times
+    Divide
+    Modulo
+    Power
+    Less
+    LessEq
+    Greater
+    GreaterEq
+    Equal
+    NotEqual
+    Factorial
+}
+
+/// The word operators of spec §4.1. They are always infix.
+pub const WORD_OPS: [str; 12] = [
+    "plus", "add", "minus", "sub", "subtract", "times", "mul", "over", "div", "divide", "mod", "pow",
+]
+
+pub fn word_op(folded: str) -> Option<Op> {
+    match folded {
+        "plus" | "add" => .Some(.Plus)
+        "minus" | "sub" | "subtract" => .Some(.Minus)
+        "times" | "mul" => .Some(.Times)
+        "over" | "div" | "divide" => .Some(.Divide)
+        "mod" => .Some(.Modulo)
+        "pow" => .Some(.Power)
+        _ => .None
+    }
+}
+
+/// A builtin function (spec §4.2).
+@derive(Copy, Eq, Show)
+pub enum Func {
+    If
+    And
+    Or
+    Not
+    Sqrt
+    Cbrt
+    Exp
+    Ln
+    Log
+    Log2
+    Hypot
+    Sin
+    Cos
+    Tan
+    Asin
+    Acos
+    Atan
+    Atan2
+    Sinh
+    Cosh
+    Tanh
+    Abs
+    Floor
+    Ceil
+    Trunc
+    Round
+    Sign
+    Fact
+    Max
+    Min
+    Randf
+    Randi
+    Band
+    Bor
+    Bxor
+    Bnot
+    Shl
+    Shr
+    Re
+    Im
+    Conj
+    Arg
+    Cis
+}
+
+pub const ALL_FUNCS: [Func; 43] = [
+    .If, .And, .Or, .Not, .Sqrt, .Cbrt, .Exp, .Ln, .Log, .Log2, .Hypot, .Sin, .Cos, .Tan, .Asin,
+    .Acos, .Atan, .Atan2, .Sinh, .Cosh, .Tanh, .Abs, .Floor, .Ceil, .Trunc, .Round, .Sign, .Fact,
+    .Max, .Min, .Randf, .Randi, .Band, .Bor, .Bxor, .Bnot, .Shl, .Shr, .Re, .Im, .Conj, .Arg, .Cis,
+]
+
+/// The primary name (spec §4: the echo uses it).
+pub fn Func.name(f: Func) -> str {
+    match f {
+        .If => "if"
+        .And => "and"
+        .Or => "or"
+        .Not => "not"
+        .Sqrt => "sqrt"
+        .Cbrt => "cbrt"
+        .Exp => "exp"
+        .Ln => "ln"
+        .Log => "log"
+        .Log2 => "log2"
+        .Hypot => "hypot"
+        .Sin => "sin"
+        .Cos => "cos"
+        .Tan => "tan"
+        .Asin => "asin"
+        .Acos => "acos"
+        .Atan => "atan"
+        .Atan2 => "atan2"
+        .Sinh => "sinh"
+        .Cosh => "cosh"
+        .Tanh => "tanh"
+        .Abs => "abs"
+        .Floor => "floor"
+        .Ceil => "ceil"
+        .Trunc => "trunc"
+        .Round => "round"
+        .Sign => "sign"
+        .Fact => "fact"
+        .Max => "max"
+        .Min => "min"
+        .Randf => "randf"
+        .Randi => "randi"
+        .Band => "band"
+        .Bor => "bor"
+        .Bxor => "bxor"
+        .Bnot => "bnot"
+        .Shl => "shl"
+        .Shr => "shr"
+        .Re => "re"
+        .Im => "im"
+        .Conj => "conj"
+        .Arg => "arg"
+        .Cis => "cis"
+    }
+}
+
+/// The second name, or "" if there is none.
+pub fn Func.alias(f: Func) -> str {
+    match f {
+        .Sqrt => "root"
+        .Fact => "factorial"
+        .Randf => "randfloat"
+        .Randi => "randint"
+        _ => ""
+    }
+}
+
+/// The number of arguments a builtin takes: exactly `n`, or at least `n` when `at_least`.
+@derive(Copy, Eq, Show)
+pub struct Arity {
+    pub n: u64
+    pub at_least: bool
+}
+
+pub fn Func.arity(f: Func) -> Arity {
+    match f {
+        .If => Arity { n: 3, at_least: false }
+        .And | .Or | .Hypot | .Atan2 | .Randf | .Randi | .Shl | .Shr => Arity { n: 2, at_least: false }
+        .Max | .Min => Arity { n: 1, at_least: true }
+        .Band | .Bor | .Bxor => Arity { n: 2, at_least: true }
+        _ => Arity { n: 1, at_least: false }
+    }
+}
+
+pub fn function(folded: str) -> Option<Func> {
+    for f in ALL_FUNCS {
+        if f.name() == folded || (f.alias() != "" && f.alias() == folded) { return .Some(f) }
+    }
+    .None
+}
+
+/// A builtin constant (spec §4.3).
+@derive(Copy, Eq, Show)
+pub enum Const {
+    Pi
+    Tau
+    E
+    Phi
+    /// The imaginary unit (spec §3.10).
+    I
+}
+
+/// The constant names. Case is ignored, so `Π` is also π.
+pub const CONSTANT_NAMES: [str; 8] = ["π", "pi", "τ", "tau", "e", "φ", "phi", "i"]
+
+pub fn constant(folded: str) -> Option<Const> {
+    match folded {
+        "π" | "pi" => .Some(.Pi)
+        "τ" | "tau" => .Some(.Tau)
+        "e" => .Some(.E)
+        "φ" | "phi" => .Some(.Phi)
+        "i" => .Some(.I)
+        _ => .None
+    }
+}
+
+/// The symbol of a constant in the echo.
+pub fn Const.symbol(c: Const) -> str {
+    match c {
+        .Pi => "π"
+        .Tau => "τ"
+        .E => "e"
+        .Phi => "φ"
+        .I => "i"
+    }
+}
+
+/// The keywords (spec §2.2.4).
+@derive(Copy, Eq, Show)
+pub enum Keyword { To, Where, With }
+
+pub fn keyword(folded: str) -> Option<Keyword> {
+    match folded {
+        "to" => .Some(.To)
+        "where" => .Some(.Where)
+        "with" => .Some(.With)
+        _ => .None
+    }
+}
+
+/// Words that name a `to` target (spec §2.2.4, §7.7), only directly after `to`.
+pub const TARGET_WORDS: [str; 8] = ["written", "best", "base", "hex", "oct", "bin", "dec", "radix"]
+
+/// Lowercases a word for the case-insensitive tables (spec §2.2.4).
+pub fn fold_case(word: str) -> str { word.lower() }

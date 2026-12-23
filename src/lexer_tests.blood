@@ -1,0 +1,166 @@
+namespace bloodcalc
+
+/// A compact description of a token, for readable tests.
+priv fn show_token(t: Token) -> str {
+    match t.kind {
+        .Number(.Decimal { int, frac, exponent }) => {
+            let s = "num:$int"
+            if !frac.is_empty() { s.push(".$frac") }
+            if !exponent.is_empty() { s.push("e$exponent") }
+            s
+        }
+        .Number(.Based { radix, int, frac, .. }) => {
+            if frac.is_empty() { "based$radix:$int" } else { "based$radix:$int.$frac" }
+        }
+        .Variable(n) => "$$$n"
+        .Function(n) => "#$n"
+        .Dollar => "$$"
+        .Hash => "#"
+        .KeywordTok(k) => "kw:$k"
+        .WordOp(o) => "wordop:$o"
+        .OpTok(o) => "op:$o"
+        .Builtin(f) => "fn:${f.name()}"
+        .Constant(c) => "const:$c"
+        .Unit(u) => "unit:${u.unit.symbol()}"
+        .Word(w) => "word:$w"
+        .Previous { back, bare } => "prev:$back:$bare"
+        .StatementResult(n) => "at:$n"
+        .Superscript { negative, digits } => if negative { "sup:-$digits" } else { "sup:$digits" }
+        .Error(d) => "error:${d.kind.id()}:${d.message}"
+        .LParen => "LParen"
+        .RParen => "RParen"
+        .Comma => "Comma"
+        .Assign => "Assign"
+        .Colon => "Colon"
+        .LBrace => "LBrace"
+        .RBrace => "RBrace"
+        .Semicolon => "Semicolon"
+        .Arrow => "Arrow"
+        .Dot => "Dot"
+        .Newline => "Newline"
+    }
+}
+
+priv fn toks(source: str) -> str {
+    let parts: Vec<str> = []
+    for t in lex(source) { parts.push(show_token(t)) }
+    std.text.join(parts, " | ")
+}
+
+priv fn spans_of(source: str) -> str {
+    let parts: Vec<str> = []
+    for t in lex(source) { parts.push("${t.span.start}-${t.span.end}") }
+    std.text.join(parts, " ")
+}
+
+test "exponent table spec 2.2.2" {
+    assert toks("2e3") == "num:2e3"
+    assert toks("2e-3") == "num:2e-3"
+    assert toks("2e+3") == "num:2e3"
+    assert toks("2e") == "num:2 | const:Const.E"
+    assert toks("2e - 3") == "num:2 | const:Const.E | op:Op.Minus | num:3"
+    assert toks("2ex") == "num:2 | word:ex"
+    assert toks("2E3") == "num:2e3"
+}
+
+test "decimal numbers" {
+    assert toks("1_000_000") == "num:1000000"
+    assert toks("0.1") == "num:0.1"
+    assert toks(".5") == "num:.5"
+    assert toks("10.") == "num:10"
+    assert toks("1.5e-7") == "num:1.5e-7"
+    assert toks("1.e5") == "num:1e5"
+    assert toks("2 3") == "num:2 | num:3"
+}
+
+test "malformed numbers spec 2.2.2" {
+    for bad in ["1.2.3", "1..2", ".", "1__0", "1_", "1._5"] {
+        assert toks(bad) == "error:malformed-number:malformed number `$bad`"
+    }
+    assert toks("_1") == "prev:1:false"
+    assert toks("_") == "prev:1:true"
+    assert toks("_x1") == "word:_x1"
+    assert spans_of("1.2.3 + 1") == "0-5 6-7 8-9"
+}
+
+test "based numbers spec 2.2.2" {
+    assert toks("0xff") == "based16:ff"
+    assert toks("0xFF") == "based16:ff"
+    assert toks("0o755") == "based8:755"
+    assert toks("0b1010_0101") == "based2:10100101"
+    assert toks("16'ff") == "based16:ff"
+    assert toks("36'zz") == "based36:zz"
+    assert toks("2'0.1") == "based2:0.1"
+    assert toks("16'f_f") == "based16:ff"
+    assert toks("0x1e5") == "based16:1e5"
+    assert toks("0XFF") == "num:0 | word:XFF"
+    assert toks("0B") == "num:0 | unit:B"
+    assert toks("0bit") == "error:malformed-number:malformed number `0bit`"
+    assert toks("0 bit") == "num:0 | unit:bit"
+    for bad in ["0b102", "0xff.8", "0x", "16'", "37'1", "1'0", "8'9", "100'1", "0x_f"] {
+        assert toks(bad) == "error:malformed-number:malformed number `$bad`"
+    }
+}
+
+test "names spec 2.2.3" {
+    assert toks("$$ΔT $$größe $$x_1") == "$$ΔT | $$größe | $$x_1"
+    assert toks("$🍕") == "$ | error:unexpected-character:unexpected character `🍕`"
+    assert toks("$1x") == "$ | num:1 | word:x"
+    assert toks("#") == "#"
+    assert toks("#area") == "#area"
+}
+
+test "words spec 2.2.4" {
+    assert toks("SIN Sin sin") == "fn:sin | fn:sin | fn:sin"
+    assert toks("pie") == "word:pie"
+    assert toks("pi π Pi") == "const:Const.Pi | const:Const.Pi | const:Const.Pi"
+    assert toks("plus MOD") == "wordop:Op.Plus | wordop:Op.Modulo"
+    assert toks("to TO where") == "kw:Keyword.To | kw:Keyword.To | kw:Keyword.Where"
+    assert toks("hex") == "word:hex"
+    assert toks("√ root") == "fn:sqrt | fn:sqrt"
+}
+
+test "min rule spec 2.2.4" {
+    assert toks("min") == "unit:min"
+    assert toks("5 min") == "num:5 | unit:min"
+    assert toks("min(3, 4)") == "fn:min | LParen | num:3 | Comma | num:4 | RParen"
+    assert toks("min (3)") == "fn:min | LParen | num:3 | RParen"
+    assert toks("MIN 3") == "fn:min | num:3"
+    assert toks("min\n(3)") == "unit:min | Newline | LParen | num:3 | RParen"
+    assert toks("minutes") == "unit:min"
+}
+
+test "symbols spec 2.2.5" {
+    assert toks("**") == "op:Op.Power"
+    assert toks("5!=120") == "num:5 | op:Op.NotEqual | num:120"
+    assert toks("−") == "op:Op.Minus"
+    assert toks("× ÷ ⋅ ·") == "op:Op.Times | op:Op.Divide | Dot | Dot"
+    assert toks("≤ <= ≥ >= ≠ ==") == "op:Op.LessEq | op:Op.LessEq | op:Op.GreaterEq | op:Op.GreaterEq | op:Op.NotEqual | op:Op.Equal"
+    assert toks("@") == "error:unexpected-character:unexpected character `@`"
+    assert toks("@12") == "at:12"
+    assert toks("1 @ 2") == "num:1 | error:unexpected-character:unexpected character `@` | num:2"
+}
+
+test "comments and units" {
+    assert toks("$$tax = 0.13 // HST") == "$$tax | Assign | num:0.13"
+    assert toks("1 // a\n2") == "num:1 | Newline | num:2"
+    assert toks("5 km/h") == "num:5 | unit:km | op:Op.Divide | unit:h"
+    assert toks("m²") == "unit:m | sup:2"
+    assert toks("s⁻¹") == "unit:s | sup:-1"
+    assert toks("m⁻") == "unit:m | error:unexpected-character:unexpected character `⁻`"
+    assert toks("30°") == "num:30 | unit:°"
+    assert toks("20 °C") == "num:20 | unit:°C"
+    assert toks("degC degF") == "unit:°C | unit:°F"
+    assert toks("µs μs us") == "unit:µs | unit:µs | unit:µs"
+    assert toks("kΩ Ω ohm \u{2126}") == "unit:kΩ | unit:Ω | unit:Ω | unit:Ω"
+    assert toks("2->3") == "num:2 | Arrow | num:3"
+    assert spans_of("2 × pie") == "0-1 2-3 4-7"
+}
+
+test "incomplete blocks spec 2.1" {
+    assert is_incomplete("#f $$a = {")
+    assert !is_incomplete("#f $$a = { $$a }")
+    assert !is_incomplete("// {")
+    assert !is_incomplete("}")
+    assert is_incomplete("{ {\n}")
+}

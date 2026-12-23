@@ -1,0 +1,210 @@
+// Session settings (spec §3.9) and the settings that `:set` and `with` change.
+namespace bloodcalc
+
+/// How rationals are shown (spec §3.2.1, setting `display`).
+@derive(Copy, Eq, Show)
+pub enum Display { Decimal, Fraction }
+
+/// The default display unit of quantities (spec §7.5.2, setting `units`).
+@derive(Copy, Eq, Show)
+pub enum UnitDisplay { Written, Best, Base }
+
+/// How the exponent of decimal scientific notation is written (spec §3.2.1).
+@derive(Copy, Eq, Show)
+pub enum Exponent {
+    /// `1.2e5`.
+    E
+    /// `1.2×10⁵`.
+    Power
+}
+
+/// How complex numbers are shown (spec §3.10.4, setting `polar`).
+@derive(Copy, Eq, Show)
+pub enum Polar {
+    /// Rectangular: `3 + 4i`.
+    Off
+    /// `5∠53.13010235°`.
+    Angle
+    /// `5 e^(0.927295218i)`.
+    Exp
+}
+
+/// What happens when a decision cannot be made (spec §3.1.3, setting `compare`).
+@derive(Copy, Eq, Show)
+pub enum Compare { Tolerant, Strict }
+
+/// Session settings (spec §3.9). `Config.defaults()` gives the spec's defaults.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// Display precision *P*, 1–1000.
+    pub precision: u64
+    pub display: Display
+    pub exponent: Exponent
+    pub polar: Polar
+    /// Default output base, 2–36.
+    pub base: u64
+    pub units: UnitDisplay
+    /// A real function outside its real domain gives a complex result (spec §3.10.3).
+    pub complex: bool
+    pub compare: Compare
+    /// 10–10000.
+    pub compare_digits: u64
+    /// 1024–16777216.
+    pub exact_bits: u64
+    /// Recursion limit, 1–10000.
+    pub max_depth: u64
+    /// False seeds from OS entropy (spec §3.8).
+    pub seeded: bool
+    pub seed: u64
+    /// Show the values that a result read from the session (spec §5.6).
+    pub show_inputs: bool
+}
+
+pub fn Config.defaults() -> Config {
+    Config {
+        precision: 10
+        display: .Decimal
+        exponent: .E
+        polar: .Off
+        base: 10
+        units: .Written
+        complex: false
+        compare: .Tolerant
+        compare_digits: 100
+        exact_bits: 65_536
+        max_depth: 256
+        seeded: false
+        seed: 0
+        show_inputs: false
+    }
+}
+
+/// One `:set name value`, already checked against the ranges of spec §3.9.
+@derive(Copy, Eq, Show)
+pub enum Setting {
+    Precision(u64)
+    DisplaySet(Display)
+    ExponentSet(Exponent)
+    PolarSet(Polar)
+    Base(u64)
+    Units(UnitDisplay)
+    Complex(bool)
+    CompareSet(Compare)
+    CompareDigits(u64)
+    ExactBits(u64)
+    MaxDepth(u64)
+    Seed(u64)
+    ShowInputs(bool)
+}
+
+/// The setting names, in the order of spec §3.9 (`:set` lists them in this order).
+pub const SETTING_NAMES: [str; 13] = [
+    "precision", "display", "exponent", "polar", "base", "units", "complex", "compare",
+    "compare_digits", "exact_bits", "max_depth", "seed", "show_inputs",
+]
+
+/// The inclusive range of each numeric setting (spec §3.9).
+pub const PRECISION_RANGE: (u64, u64) = (1, 1000)
+pub const BASE_RANGE: (u64, u64) = (2, 36)
+pub const COMPARE_DIGITS_RANGE: (u64, u64) = (10, 10_000)
+pub const EXACT_BITS_RANGE: (u64, u64) = (1024, 16_777_216)
+pub const MAX_DEPTH_RANGE: (u64, u64) = (1, 10_000)
+pub const SEED_RANGE: (u64, u64) = (0, 18_446_744_073_709_551_615)
+
+/// The value of `polar` as `:set` writes it.
+pub fn polar_word(p: Polar) -> str {
+    match p {
+        .Off => "off"
+        .Angle => "angle"
+        .Exp => "exp"
+    }
+}
+
+priv fn on_off(on: bool) -> str { if on { "on" } else { "off" } }
+
+/// The base as `:set` writes it: `dec`, `hex`, `oct`, `bin` or the number.
+pub fn base_word(b: u64) -> str {
+    match b {
+        10 => "dec"
+        16 => "hex"
+        8 => "oct"
+        2 => "bin"
+        _ => "$b"
+    }
+}
+
+/// The name of a setting as `:set` lists it.
+pub fn Setting.name(s: Setting) -> str {
+    match s {
+        .Precision(_) => "precision"
+        .DisplaySet(_) => "display"
+        .ExponentSet(_) => "exponent"
+        .PolarSet(_) => "polar"
+        .Base(_) => "base"
+        .Units(_) => "units"
+        .Complex(_) => "complex"
+        .CompareSet(_) => "compare"
+        .CompareDigits(_) => "compare_digits"
+        .ExactBits(_) => "exact_bits"
+        .MaxDepth(_) => "max_depth"
+        .Seed(_) => "seed"
+        .ShowInputs(_) => "show_inputs"
+    }
+}
+
+/// The value of a setting as `:set` lists it: `5`, `hex`, `fraction`.
+pub fn Setting.value(s: Setting) -> str {
+    match s {
+        .Precision(p) => "$p"
+        .DisplaySet(d) => match d { .Decimal => "decimal", .Fraction => "fraction" }
+        .ExponentSet(e) => match e { .E => "e", .Power => "power" }
+        .PolarSet(p) => polar_word(p)
+        .Base(b) => base_word(b)
+        .Units(u) => match u { .Written => "written", .Best => "best", .Base => "base" }
+        .Complex(on) => on_off(on)
+        .CompareSet(c) => match c { .Tolerant => "tolerant", .Strict => "strict" }
+        .CompareDigits(n) => "$n"
+        .ExactBits(n) => "$n"
+        .MaxDepth(n) => "$n"
+        .Seed(n) => "$n"
+        .ShowInputs(on) => on_off(on)
+    }
+}
+
+/// `config` with `s` applied.
+pub fn Config.with(c: Config, s: Setting) -> Config {
+    match s {
+        .Precision(p) => Config { precision: p, ..c }
+        .DisplaySet(d) => Config { display: d, ..c }
+        .ExponentSet(e) => Config { exponent: e, ..c }
+        .PolarSet(p) => Config { polar: p, ..c }
+        .Base(b) => Config { base: b, ..c }
+        .Units(u) => Config { units: u, ..c }
+        .Complex(on) => Config { complex: on, ..c }
+        .CompareSet(m) => Config { compare: m, ..c }
+        .CompareDigits(n) => Config { compare_digits: n, ..c }
+        .ExactBits(n) => Config { exact_bits: n, ..c }
+        .MaxDepth(n) => Config { max_depth: n, ..c }
+        .Seed(n) => Config { seeded: true, seed: n, ..c }
+        .ShowInputs(on) => Config { show_inputs: on, ..c }
+    }
+}
+
+/// The setting `name` as `config` has it.
+pub fn Config.setting(c: Config, name: str) -> Setting {
+    match name {
+        "precision" => .Precision(c.precision)
+        "display" => .DisplaySet(c.display)
+        "exponent" => .ExponentSet(c.exponent)
+        "polar" => .PolarSet(c.polar)
+        "base" => .Base(c.base)
+        "units" => .Units(c.units)
+        "complex" => .Complex(c.complex)
+        "compare" => .CompareSet(c.compare)
+        "compare_digits" => .CompareDigits(c.compare_digits)
+        "exact_bits" => .ExactBits(c.exact_bits)
+        "max_depth" => .MaxDepth(c.max_depth)
+        "seed" => .Seed(c.seed)
+        _ => .ShowInputs(c.show_inputs)
+    }
+}

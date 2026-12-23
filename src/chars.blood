@@ -1,0 +1,94 @@
+// Character helpers. Sources are handled as `Vec<u32>` of Unicode scalar values, so spans
+// count characters as the spec requires (spec §2.1).
+namespace bloodcalc
+
+/// No character: what `peek` returns past the end.
+pub const NO_CHAR: u32 = 0xFFFF_FFFF
+
+/// The scalar values of `s`.
+pub fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s.chars() {
+        let v: u32 = c
+        out.push(v)
+    }
+    out
+}
+
+/// The text of `cs[start..end]`.
+pub fn text_of(cs: [u32], start: u64, end: u64) -> str {
+    let out = ""
+    for i in start..end { out.push_scalar(cs[i]) }
+    out
+}
+
+/// One character as text.
+pub fn char_text(c: u32) -> str {
+    let out = ""
+    out.push_scalar(c)
+    out
+}
+
+/// Unicode `White_Space`.
+pub fn is_ws(c: u32) -> bool {
+    (c >= 0x9 && c <= 0xD) || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F
+        || c == 0x205F || c == 0x3000
+}
+
+pub fn is_digit(c: u32) -> bool { c >= 0x30 && c <= 0x39 }
+
+pub fn is_ascii_alpha(c: u32) -> bool { (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) }
+
+pub fn is_ascii_alnum(c: u32) -> bool { is_digit(c) || is_ascii_alpha(c) }
+
+/// The value of an ASCII digit or letter (`a`/`A` = 10), or 99 for anything else.
+pub fn digit_value(c: u32) -> u64 {
+    if is_digit(c) { return (c - 0x30).to_u64() }
+    if c >= 0x61 && c <= 0x7A { return (c - 0x61 + 10).to_u64() }
+    if c >= 0x41 && c <= 0x5A { return (c - 0x41 + 10).to_u64() }
+    99
+}
+
+/// ASCII lowercase of one character.
+pub fn ascii_lower(c: u32) -> u32 { if c >= 0x41 && c <= 0x5A { c + 32 } else { c } }
+
+/// Identifier characters (spec §2.2.3): XID plus `_`. `·` (U+00B7) is `XID_Continue` in
+/// Unicode, but here it is the unit product (spec §7.4), so it is excluded.
+pub fn is_ident_start(c: u32) -> bool { c == 0x5F || is_xid_start(c) }
+
+pub fn is_ident_continue(c: u32) -> bool { c != 0xB7 && is_xid_continue(c) }
+
+/// Letters and digits, for the parameter hint (Rust's `char::is_alphanumeric`).
+pub fn is_alnum(c: u32) -> bool {
+    if c < 0x80 { return is_ascii_alnum(c) }
+    let .Some(ch) = std.text.Char.check(c) else { return false }
+    std.text.is_alphanumeric(ch)
+}
+
+/// The number of characters in `s`.
+pub fn char_len(s: str) -> u64 { std.text.char_count(s) }
+
+/// True if `s` is non-empty and all ASCII digits.
+pub fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// `s` without leading `c` bytes (ASCII).
+pub fn trim_start_byte(s: str, c: u8) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == c { i += 1 }
+    s[i..].to_owned()
+}
+
+/// `s` without trailing `c` bytes (ASCII).
+pub fn trim_end_byte(s: str, c: u8) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == c { n -= 1 }
+    s[..n].to_owned()
+}

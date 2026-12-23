@@ -1,0 +1,124 @@
+// Diagnostics (spec chapter 6).
+namespace bloodcalc
+
+/// A half-open range `[start, end)` of character positions in a source (spec §2.1).
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn span(start: u64, end: u64) -> Span { Span { start, end } }
+
+/// The kind of a diagnostic: a stable identifier (spec §6.1).
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    UnexpectedCharacter
+    MalformedNumber
+    SizeLimit
+    UnknownName
+    UnexpectedToken
+    ExpectedExpression
+    UnclosedParen
+    UnmatchedParen
+    InvalidParameter
+    DuplicateParameter
+    ReservedName
+    TooDeep
+    InputTooLong
+    UnknownCommand
+    InvalidArgument
+    Arity
+    UnknownVariable
+    UnknownFunction
+    Domain
+    Undecidable
+    DimensionMismatch
+    NeedsDimensionless
+    InvalidPower
+    InvalidConversion
+    TemperatureContext
+    UnclosedBlock
+    BlockNeedsResult
+    DuplicateBinding
+    UsedBeforeBound
+    TooComplex
+    Interrupted
+    RecursionLimit
+    LoadFailed
+}
+
+/// The stable identifier, as written in spec §6.1.
+pub fn Kind.id(k: Kind) -> str {
+    match k {
+        .UnexpectedCharacter => "unexpected-character"
+        .MalformedNumber => "malformed-number"
+        .SizeLimit => "size-limit"
+        .UnknownName => "unknown-name"
+        .UnexpectedToken => "unexpected-token"
+        .ExpectedExpression => "expected-expression"
+        .UnclosedParen => "unclosed-paren"
+        .UnmatchedParen => "unmatched-paren"
+        .InvalidParameter => "invalid-parameter"
+        .DuplicateParameter => "duplicate-parameter"
+        .ReservedName => "reserved-name"
+        .TooDeep => "too-deep"
+        .InputTooLong => "input-too-long"
+        .UnknownCommand => "unknown-command"
+        .InvalidArgument => "invalid-argument"
+        .Arity => "arity"
+        .UnknownVariable => "unknown-variable"
+        .UnknownFunction => "unknown-function"
+        .Domain => "domain"
+        .Undecidable => "undecidable"
+        .DimensionMismatch => "dimension-mismatch"
+        .NeedsDimensionless => "needs-dimensionless"
+        .InvalidPower => "invalid-power"
+        .InvalidConversion => "invalid-conversion"
+        .TemperatureContext => "temperature-context"
+        .UnclosedBlock => "unclosed-block"
+        .BlockNeedsResult => "block-needs-result"
+        .DuplicateBinding => "duplicate-binding"
+        .UsedBeforeBound => "used-before-bound"
+        .TooComplex => "too-complex"
+        .Interrupted => "interrupted"
+        .RecursionLimit => "recursion-limit"
+        .LoadFailed => "load-failed"
+    }
+}
+
+/// One place in the call trace of a diagnostic (spec §6.2).
+@derive(Eq, Show)
+pub struct Frame {
+    /// The user function, without `#`; `.None` for the input statement.
+    pub function: Option<str>
+    /// The function's body source, or the input statement.
+    pub source: str
+    /// In `source`: where the error is (first frame), or the call to the next inner frame.
+    pub span: Span
+}
+
+/// A structured error (spec chapter 6).
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub kind: Kind
+    /// One line of text for people.
+    pub message: str
+    /// Where the problem is: in the input statement, or, when `trace` is not empty, in the
+    /// source of `trace[0]`.
+    pub span: Span
+    pub hints: Vec<str>
+    /// For an error inside a user function: the error's place, then each call that led to it,
+    /// innermost first, ending with the input statement (spec §6.2). Empty otherwise.
+    pub trace: Vec<Frame>
+}
+
+pub fn diag(kind: Kind, move message: str, at: Span) -> Diagnostic {
+    Diagnostic { kind, message, span: at, hints: [], trace: [] }
+}
+
+pub fn Diagnostic.hint(move d: Diagnostic, move hint: str) -> Diagnostic {
+    let out = d
+    out.hints.push(hint)
+    out
+}

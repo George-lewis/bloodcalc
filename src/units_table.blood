@@ -1,0 +1,295 @@
+// The unit and prefix tables (spec §7.2). Dimensions and exact factors are in units.blood.
+namespace bloodcalc
+
+/// Which prefixes a unit accepts (spec §7.2.1–§7.2.2).
+@derive(Copy, Eq, Show)
+pub enum Prefixable {
+    No
+    /// Every SI prefix.
+    Si
+    /// For `bit` and `B`: SI prefixes from `k` upward, and the binary prefixes.
+    Information
+}
+
+/// A unit: up to three case-sensitive symbols (the first is the primary symbol) and up to two
+/// long names as singular and plural, lowercase, matched without regard to case.
+pub struct UnitDef {
+    pub symbols: [str; 3]
+    pub nsymbols: u64
+    pub singular: [str; 2]
+    pub plural: [str; 2]
+    pub nlong: u64
+    pub prefixable: Prefixable
+    /// `°C` and `°F`: only allowed in `to` conversions (spec §7.9).
+    pub temperature: bool
+}
+
+/// Every unit of spec §7.2.1, in the order of its tables. `UnitRef.unit` indexes it.
+pub const UNITS: [UnitDef; 58] = [
+    // SI base units
+    UnitDef { symbols: ["m", "", ""], nsymbols: 1, singular: ["meter", "metre"], plural: ["meters", "metres"], nlong: 2, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["g", "", ""], nsymbols: 1, singular: ["gram", ""], plural: ["grams", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["s", "", ""], nsymbols: 1, singular: ["second", ""], plural: ["seconds", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["A", "", ""], nsymbols: 1, singular: ["ampere", "amp"], plural: ["amperes", "amps"], nlong: 2, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["K", "", ""], nsymbols: 1, singular: ["kelvin", ""], plural: ["kelvin", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["mol", "", ""], nsymbols: 1, singular: ["mole", ""], plural: ["moles", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["cd", "", ""], nsymbols: 1, singular: ["candela", ""], plural: ["candelas", ""], nlong: 1, prefixable: .Si, temperature: false },
+    // SI derived units
+    UnitDef { symbols: ["rad", "", ""], nsymbols: 1, singular: ["radian", ""], plural: ["radians", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["sr", "", ""], nsymbols: 1, singular: ["steradian", ""], plural: ["steradians", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["Hz", "", ""], nsymbols: 1, singular: ["hertz", ""], plural: ["hertz", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["N", "", ""], nsymbols: 1, singular: ["newton", ""], plural: ["newtons", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["Pa", "", ""], nsymbols: 1, singular: ["pascal", ""], plural: ["pascals", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["J", "", ""], nsymbols: 1, singular: ["joule", ""], plural: ["joules", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["W", "", ""], nsymbols: 1, singular: ["watt", ""], plural: ["watts", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["C", "", ""], nsymbols: 1, singular: ["coulomb", ""], plural: ["coulombs", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["V", "", ""], nsymbols: 1, singular: ["volt", ""], plural: ["volts", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["F", "", ""], nsymbols: 1, singular: ["farad", ""], plural: ["farads", ""], nlong: 1, prefixable: .Si, temperature: false },
+    // `Ω` is U+03A9; the ohm sign U+2126 is accepted too (spec §7.4).
+    UnitDef { symbols: ["Ω", "\u{2126}", "ohm"], nsymbols: 3, singular: ["ohm", ""], plural: ["ohms", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["S", "", ""], nsymbols: 1, singular: ["siemens", ""], plural: ["siemens", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["Wb", "", ""], nsymbols: 1, singular: ["weber", ""], plural: ["webers", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["T", "", ""], nsymbols: 1, singular: ["tesla", ""], plural: ["teslas", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["H", "", ""], nsymbols: 1, singular: ["henry", ""], plural: ["henries", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["lm", "", ""], nsymbols: 1, singular: ["lumen", ""], plural: ["lumens", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["lx", "", ""], nsymbols: 1, singular: ["lux", ""], plural: ["lux", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["Bq", "", ""], nsymbols: 1, singular: ["becquerel", ""], plural: ["becquerels", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["Gy", "", ""], nsymbols: 1, singular: ["gray", ""], plural: ["grays", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["Sv", "", ""], nsymbols: 1, singular: ["sievert", ""], plural: ["sieverts", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["kat", "", ""], nsymbols: 1, singular: ["katal", ""], plural: ["katals", ""], nlong: 1, prefixable: .Si, temperature: false },
+    // Common non-SI units
+    UnitDef { symbols: ["min", "", ""], nsymbols: 1, singular: ["minute", ""], plural: ["minutes", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["h", "", ""], nsymbols: 1, singular: ["hour", ""], plural: ["hours", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["d", "", ""], nsymbols: 1, singular: ["day", ""], plural: ["days", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["wk", "", ""], nsymbols: 1, singular: ["week", ""], plural: ["weeks", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["yr", "", ""], nsymbols: 1, singular: ["year", ""], plural: ["years", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["L", "", ""], nsymbols: 1, singular: ["liter", "litre"], plural: ["liters", "litres"], nlong: 2, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["t", "", ""], nsymbols: 1, singular: ["tonne", ""], plural: ["tonnes", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["°", "deg", ""], nsymbols: 2, singular: ["degree", ""], plural: ["degrees", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["grad", "", ""], nsymbols: 1, singular: ["gradian", ""], plural: ["gradians", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["turn", "", ""], nsymbols: 1, singular: ["turn", ""], plural: ["turns", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["ha", "", ""], nsymbols: 1, singular: ["hectare", ""], plural: ["hectares", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["bar", "", ""], nsymbols: 1, singular: ["bar", ""], plural: ["bars", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["eV", "", ""], nsymbols: 1, singular: ["electronvolt", ""], plural: ["electronvolts", ""], nlong: 1, prefixable: .Si, temperature: false },
+    UnitDef { symbols: ["Wh", "", ""], nsymbols: 1, singular: ["watthour", ""], plural: ["watthours", ""], nlong: 1, prefixable: .Si, temperature: false },
+    // US customary and imperial units
+    UnitDef { symbols: ["in", "", ""], nsymbols: 1, singular: ["inch", ""], plural: ["inches", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["ft", "", ""], nsymbols: 1, singular: ["foot", ""], plural: ["feet", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["yd", "", ""], nsymbols: 1, singular: ["yard", ""], plural: ["yards", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["mi", "", ""], nsymbols: 1, singular: ["mile", ""], plural: ["miles", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["oz", "", ""], nsymbols: 1, singular: ["ounce", ""], plural: ["ounces", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["lb", "", ""], nsymbols: 1, singular: ["pound", ""], plural: ["pounds", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["gal", "", ""], nsymbols: 1, singular: ["gallon", ""], plural: ["gallons", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["qt", "", ""], nsymbols: 1, singular: ["quart", ""], plural: ["quarts", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["pt", "", ""], nsymbols: 1, singular: ["pint", ""], plural: ["pints", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["floz", "", ""], nsymbols: 1, singular: ["fluid_ounce", ""], plural: ["fluid_ounces", ""], nlong: 1, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["mph", "", ""], nsymbols: 1, singular: ["", ""], plural: ["", ""], nlong: 0, prefixable: .No, temperature: false },
+    UnitDef { symbols: ["psi", "", ""], nsymbols: 1, singular: ["", ""], plural: ["", ""], nlong: 0, prefixable: .No, temperature: false },
+    // Information units
+    UnitDef { symbols: ["bit", "", ""], nsymbols: 1, singular: ["bit", ""], plural: ["bits", ""], nlong: 1, prefixable: .Information, temperature: false },
+    UnitDef { symbols: ["B", "", ""], nsymbols: 1, singular: ["byte", ""], plural: ["bytes", ""], nlong: 1, prefixable: .Information, temperature: false },
+    // Temperature scales
+    UnitDef { symbols: ["°C", "degC", ""], nsymbols: 2, singular: ["celsius", ""], plural: ["celsius", ""], nlong: 1, prefixable: .No, temperature: true },
+    UnitDef { symbols: ["°F", "degF", ""], nsymbols: 2, singular: ["fahrenheit", ""], plural: ["fahrenheit", ""], nlong: 1, prefixable: .No, temperature: true },
+]
+
+pub const UNIT_COUNT: u64 = 58
+
+/// What a prefix multiplies by: 10 or 2 to `exp`.
+@derive(Copy, Eq, Show)
+pub struct Scale {
+    pub binary: bool
+    pub exp: i64
+}
+
+pub struct PrefixDef {
+    /// Case-sensitive symbols. The first is the primary symbol.
+    pub symbols: [str; 3]
+    pub nsymbols: u64
+    /// The long prefix, lowercase.
+    pub long: str
+    pub scale: Scale
+}
+
+/// The prefixes of spec §7.2.2. `UnitRef.prefix` indexes it.
+pub const PREFIXES: [PrefixDef; 30] = [
+    PrefixDef { symbols: ["Q", "", ""], nsymbols: 1, long: "quetta", scale: Scale { binary: false, exp: 30 } },
+    PrefixDef { symbols: ["R", "", ""], nsymbols: 1, long: "ronna", scale: Scale { binary: false, exp: 27 } },
+    PrefixDef { symbols: ["Y", "", ""], nsymbols: 1, long: "yotta", scale: Scale { binary: false, exp: 24 } },
+    PrefixDef { symbols: ["Z", "", ""], nsymbols: 1, long: "zetta", scale: Scale { binary: false, exp: 21 } },
+    PrefixDef { symbols: ["E", "", ""], nsymbols: 1, long: "exa", scale: Scale { binary: false, exp: 18 } },
+    PrefixDef { symbols: ["P", "", ""], nsymbols: 1, long: "peta", scale: Scale { binary: false, exp: 15 } },
+    PrefixDef { symbols: ["T", "", ""], nsymbols: 1, long: "tera", scale: Scale { binary: false, exp: 12 } },
+    PrefixDef { symbols: ["G", "", ""], nsymbols: 1, long: "giga", scale: Scale { binary: false, exp: 9 } },
+    PrefixDef { symbols: ["M", "", ""], nsymbols: 1, long: "mega", scale: Scale { binary: false, exp: 6 } },
+    PrefixDef { symbols: ["k", "", ""], nsymbols: 1, long: "kilo", scale: Scale { binary: false, exp: 3 } },
+    PrefixDef { symbols: ["h", "", ""], nsymbols: 1, long: "hecto", scale: Scale { binary: false, exp: 2 } },
+    PrefixDef { symbols: ["da", "", ""], nsymbols: 1, long: "deca", scale: Scale { binary: false, exp: 1 } },
+    PrefixDef { symbols: ["d", "", ""], nsymbols: 1, long: "deci", scale: Scale { binary: false, exp: -1 } },
+    PrefixDef { symbols: ["c", "", ""], nsymbols: 1, long: "centi", scale: Scale { binary: false, exp: -2 } },
+    PrefixDef { symbols: ["m", "", ""], nsymbols: 1, long: "milli", scale: Scale { binary: false, exp: -3 } },
+    PrefixDef { symbols: ["µ", "μ", "u"], nsymbols: 3, long: "micro", scale: Scale { binary: false, exp: -6 } },
+    PrefixDef { symbols: ["n", "", ""], nsymbols: 1, long: "nano", scale: Scale { binary: false, exp: -9 } },
+    PrefixDef { symbols: ["p", "", ""], nsymbols: 1, long: "pico", scale: Scale { binary: false, exp: -12 } },
+    PrefixDef { symbols: ["f", "", ""], nsymbols: 1, long: "femto", scale: Scale { binary: false, exp: -15 } },
+    PrefixDef { symbols: ["a", "", ""], nsymbols: 1, long: "atto", scale: Scale { binary: false, exp: -18 } },
+    PrefixDef { symbols: ["z", "", ""], nsymbols: 1, long: "zepto", scale: Scale { binary: false, exp: -21 } },
+    PrefixDef { symbols: ["y", "", ""], nsymbols: 1, long: "yocto", scale: Scale { binary: false, exp: -24 } },
+    PrefixDef { symbols: ["r", "", ""], nsymbols: 1, long: "ronto", scale: Scale { binary: false, exp: -27 } },
+    PrefixDef { symbols: ["q", "", ""], nsymbols: 1, long: "quecto", scale: Scale { binary: false, exp: -30 } },
+    PrefixDef { symbols: ["Ki", "", ""], nsymbols: 1, long: "kibi", scale: Scale { binary: true, exp: 10 } },
+    PrefixDef { symbols: ["Mi", "", ""], nsymbols: 1, long: "mebi", scale: Scale { binary: true, exp: 20 } },
+    PrefixDef { symbols: ["Gi", "", ""], nsymbols: 1, long: "gibi", scale: Scale { binary: true, exp: 30 } },
+    PrefixDef { symbols: ["Ti", "", ""], nsymbols: 1, long: "tebi", scale: Scale { binary: true, exp: 40 } },
+    PrefixDef { symbols: ["Pi", "", ""], nsymbols: 1, long: "pebi", scale: Scale { binary: true, exp: 50 } },
+    PrefixDef { symbols: ["Ei", "", ""], nsymbols: 1, long: "exbi", scale: Scale { binary: true, exp: 60 } },
+]
+
+pub const PREFIX_COUNT: u64 = 30
+
+/// A unit, possibly with a prefix: what a unit word means. `prefix` is `NO_PREFIX` for none.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct UnitRef {
+    pub unit: u64
+    pub prefix: u64
+}
+
+pub const NO_PREFIX: u64 = 1000
+
+pub fn UnitRef.has_prefix(r: UnitRef) -> bool { r.prefix != NO_PREFIX }
+
+/// A unit word as the lexer found it.
+@derive(Copy, Eq, Show)
+pub struct UnitWord {
+    pub unit: UnitRef
+    /// True if it was written as a long name (`kilometers`), false for a symbol (`km`).
+    pub long: bool
+}
+
+/// Whether `prefix` may be used with a unit that is `prefixable` (spec §7.2.2).
+pub fn allows(prefixable: Prefixable, scale: Scale) -> bool {
+    match prefixable {
+        .No => false
+        .Si => !scale.binary
+        .Information => scale.binary || scale.exp >= 3
+    }
+}
+
+priv fn has_symbol(u: UnitDef, word: str) -> bool {
+    for i in 0..u.nsymbols {
+        if u.symbols[i] == word { return true }
+    }
+    false
+}
+
+priv fn long_reading(folded: str) -> Option<u64> {
+    for i in 0..UNIT_COUNT {
+        let u = UNITS[i]
+        for j in 0..u.nlong {
+            if u.singular[j] == folded || u.plural[j] == folded { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// What a word means as a unit (spec §7.2.3, steps 2 and 3), or `.None`. Builtin words are
+/// classified before units (spec §2.2.4), so the caller checks them first.
+pub fn lookup_unit_word(word: str) -> Option<UnitWord> {
+    // Step 2: a unit symbol, exactly; an exact unit name wins over a prefix split.
+    for i in 0..UNIT_COUNT {
+        if has_symbol(UNITS[i], word) {
+            return .Some(UnitWord { unit: UnitRef { unit: i, prefix: NO_PREFIX }, long: false })
+        }
+    }
+    // Step 2: a prefixed unit symbol. The table has at most one reading of each word.
+    for p in 0..PREFIX_COUNT {
+        let prefix = PREFIXES[p]
+        for k in 0..prefix.nsymbols {
+            let psym = prefix.symbols[k]
+            if word.len() > psym.len() && word.starts_with(psym) {
+                let rest: view str = word[psym.len()..]
+                for i in 0..UNIT_COUNT {
+                    let u = UNITS[i]
+                    if allows(u.prefixable, prefix.scale) && has_symbol(u, rest) {
+                        return .Some(UnitWord { unit: UnitRef { unit: i, prefix: p }, long: false })
+                    }
+                }
+            }
+        }
+    }
+    // Step 3: a long name, without regard to case, singular or plural, possibly prefixed.
+    let folded = fold_case(word)
+    if long_reading(folded) is .Some(i) {
+        return .Some(UnitWord { unit: UnitRef { unit: i, prefix: NO_PREFIX }, long: true })
+    }
+    for p in 0..PREFIX_COUNT {
+        let prefix = PREFIXES[p]
+        if folded.len() > prefix.long.len() && folded.starts_with(prefix.long) {
+            let rest: view str = folded[prefix.long.len()..]
+            if long_reading(rest) is .Some(i) && allows(UNITS[i].prefixable, prefix.scale) {
+                return .Some(UnitWord { unit: UnitRef { unit: i, prefix: p }, long: true })
+            }
+        }
+    }
+    .None
+}
+
+/// Unit words for "did you mean" hints (spec §7.2.3), with true for a long name. Unprefixed
+/// symbols and long names first, then prefixed symbols.
+pub fn suggestion_words() -> Vec<(str, bool)> {
+    let words: Vec<(str, bool)> = []
+    for i in 0..UNIT_COUNT {
+        let u = UNITS[i]
+        for j in 0..u.nsymbols { words.push((u.symbols[j].clone(), false)) }
+        for j in 0..u.nlong { words.push((u.singular[j].clone(), true)) }
+    }
+    for i in 0..UNIT_COUNT {
+        let u = UNITS[i]
+        for p in 0..PREFIX_COUNT {
+            let prefix = PREFIXES[p]
+            if allows(u.prefixable, prefix.scale) {
+                for k in 0..prefix.nsymbols {
+                    for j in 0..u.nsymbols { words.push(("${prefix.symbols[k]}${u.symbols[j]}", false)) }
+                }
+            }
+        }
+    }
+    words
+}
+
+/// Prefixed units that are shown as symbols (spec §7.5.3). Any other prefixed unit is spelled
+/// out with its long name.
+pub const COMMON_PREFIXED: [str; 55] = [
+    "km", "cm", "mm", "µm", "nm", "mg", "kg", "ms", "µs", "ns", "ps", "kJ", "MJ", "GJ", "kWh",
+    "MWh", "kW", "MW", "GW", "kHz", "MHz", "GHz", "THz", "hPa", "kPa", "MPa", "mbar", "mL", "kN",
+    "mA", "kA", "mV", "kV", "kΩ", "MΩ", "µF", "nF", "pF", "mmol", "µmol", "keV", "MeV", "GeV",
+    "kB", "MB", "GB", "TB", "PB", "KiB", "MiB", "GiB", "TiB", "kbit", "Mbit", "Gbit",
+]
+
+/// The primary symbol, with the primary prefix symbol: `km`, `µs`.
+pub fn UnitRef.symbol(r: UnitRef) -> str {
+    let unit = UNITS[r.unit].symbols[0]
+    if r.has_prefix() { "${PREFIXES[r.prefix].symbols[0]}$unit" } else { unit.clone() }
+}
+
+/// The long name, singular or plural, with the long prefix: `kiloseconds`. `.None` for units
+/// without a long name (`mph`).
+pub fn UnitRef.long_name(r: UnitRef, plural: bool) -> Option<str> {
+    let u = UNITS[r.unit]
+    if u.nlong == 0 { return .None }
+    let name = if plural { u.plural[0] } else { u.singular[0] }
+    if r.has_prefix() { .Some("${PREFIXES[r.prefix].long}$name") } else { .Some(name.clone()) }
+}
+
+/// True if this unit is shown as a symbol in output (spec §7.5.3): every unprefixed unit, and
+/// the common prefixed units.
+pub fn UnitRef.shown_as_symbol(r: UnitRef) -> bool {
+    if !r.has_prefix() { return true }
+    let s = r.symbol()
+    for c in COMMON_PREFIXED {
+        if c == s { return true }
+    }
+    false
+}
+
+pub fn UnitRef.is_temperature(r: UnitRef) -> bool { UNITS[r.unit].temperature }
