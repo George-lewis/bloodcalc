@@ -130,24 +130,27 @@ pub fn unit_factor(u: UnitRef) -> Number {
 
 /// The unit with this primary symbol.
 pub fn unit_named(symbol: str) -> UnitRef {
+    let units = UNITS
     for i in 0..UNIT_COUNT {
-        if UNITS[i].symbols[0] == symbol { return UnitRef { unit: i, prefix: NO_PREFIX } }
+        if units[i].symbols[0] == symbol { return UnitRef { unit: i, prefix: NO_PREFIX } }
     }
     UnitRef { unit: 0, prefix: NO_PREFIX }
 }
 
 /// The SI prefix 10^exp, if there is one.
 pub fn decimal_prefix(exp: i64) -> u64 {
+    let prefixes = PREFIXES
     for i in 0..PREFIX_COUNT {
-        let s = PREFIXES[i].scale
+        let s = prefixes[i].scale
         if !s.binary && s.exp == exp { return i }
     }
     NO_PREFIX
 }
 
 priv fn binary_prefix(exp: i64) -> u64 {
+    let prefixes = PREFIXES
     for i in 0..PREFIX_COUNT {
-        let s = PREFIXES[i].scale
+        let s = prefixes[i].scale
         if s.binary && s.exp == exp { return i }
     }
     NO_PREFIX

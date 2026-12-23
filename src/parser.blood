@@ -933,13 +933,13 @@ priv fn unknown_suggestion(word: str) -> Option<str> {
     let best_d: u64 = 99
     let best = ""
     for f in ALL_FUNCS {
-        let d = edit_distance(folded, f.name())
+        let d = distance_within(folded, f.name(), limit)
         if d > 0 && d <= limit && d < best_d {
             best_d = d
             best = f.name()
         }
         if f.alias() != "" {
-            let d2 = edit_distance(folded, f.alias())
+            let d2 = distance_within(folded, f.alias(), limit)
             if d2 > 0 && d2 <= limit && d2 < best_d {
                 best_d = d2
                 best = f.alias()
@@ -947,21 +947,21 @@ priv fn unknown_suggestion(word: str) -> Option<str> {
         }
     }
     for name in CONSTANT_NAMES {
-        let d = edit_distance(folded, name)
+        let d = distance_within(folded, name, limit)
         if d > 0 && d <= limit && d < best_d {
             best_d = d
             best = name.clone()
         }
     }
     for name in WORD_OPS {
-        let d = edit_distance(folded, name)
+        let d = distance_within(folded, name, limit)
         if d > 0 && d <= limit && d < best_d {
             best_d = d
             best = name.clone()
         }
     }
-    for w in suggestion_words() {
-        let d = if w.1 { edit_distance(folded, w.0) } else { edit_distance(word, w.0) }
+    for w in suggestion_words_near(char_len(word), limit) {
+        let d = if w.1 { distance_within(folded, w.0, limit) } else { distance_within(word, w.0, limit) }
         if d > 0 && d <= limit && d < best_d {
             best_d = d
             best = w.0.clone()

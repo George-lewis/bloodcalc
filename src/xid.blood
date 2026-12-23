@@ -387,7 +387,14 @@ priv fn in_ranges(table: [u32], c: u32) -> bool {
 }
 
 /// True if `c` is Unicode XID_Start.
-pub fn is_xid_start(c: u32) -> bool { in_ranges(XID_START, c) }
+pub fn is_xid_start(c: u32) -> bool {
+    // ASCII without reading the table: each read of a constant copies it.
+    if c < 0x80 { return (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) }
+    in_ranges(XID_START, c)
+}
 
 /// True if `c` is Unicode XID_Continue.
-pub fn is_xid_continue(c: u32) -> bool { in_ranges(XID_CONTINUE, c) }
+pub fn is_xid_continue(c: u32) -> bool {
+    if c < 0x80 { return (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F }
+    in_ranges(XID_CONTINUE, c)
+}

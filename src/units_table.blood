@@ -182,11 +182,12 @@ priv fn has_symbol(u: UnitDef, word: str) -> bool {
     false
 }
 
-priv fn long_reading(folded: str) -> Option<u64> {
+priv fn long_reading(folded: str) -> Option<u64> { long_reading_in(UNITS, folded) }
+
+priv fn long_reading_in(units: [UnitDef], folded: str) -> Option<u64> {
     for i in 0..UNIT_COUNT {
-        let u = UNITS[i]
-        for j in 0..u.nlong {
-            if u.singular[j] == folded || u.plural[j] == folded { return .Some(i) }
+        for j in 0..units[i].nlong {
+            if units[i].singular[j] == folded || units[i].plural[j] == folded { return .Some(i) }
         }
     }
     .None
@@ -195,22 +196,23 @@ priv fn long_reading(folded: str) -> Option<u64> {
 /// What a word means as a unit (spec §7.2.3, steps 2 and 3), or `.None`. Builtin words are
 /// classified before units (spec §2.2.4), so the caller checks them first.
 pub fn lookup_unit_word(word: str) -> Option<UnitWord> {
+    // The tables are read once: each read of a constant copies all of it.
+    let units = UNITS
+    let prefixes = PREFIXES
     // Step 2: a unit symbol, exactly; an exact unit name wins over a prefix split.
     for i in 0..UNIT_COUNT {
-        if has_symbol(UNITS[i], word) {
+        if has_symbol(units[i], word) {
             return .Some(UnitWord { unit: UnitRef { unit: i, prefix: NO_PREFIX }, long: false })
         }
     }
     // Step 2: a prefixed unit symbol. The table has at most one reading of each word.
     for p in 0..PREFIX_COUNT {
-        let prefix = PREFIXES[p]
-        for k in 0..prefix.nsymbols {
-            let psym = prefix.symbols[k]
+        for k in 0..prefixes[p].nsymbols {
+            let psym: view str = prefixes[p].symbols[k]
             if word.len() > psym.len() && word.starts_with(psym) {
                 let rest: view str = word[psym.len()..]
                 for i in 0..UNIT_COUNT {
-                    let u = UNITS[i]
-                    if allows(u.prefixable, prefix.scale) && has_symbol(u, rest) {
+                    if allows(units[i].prefixable, prefixes[p].scale) && has_symbol(units[i], rest) {
                         return .Some(UnitWord { unit: UnitRef { unit: i, prefix: p }, long: false })
                     }
                 }
@@ -219,14 +221,14 @@ pub fn lookup_unit_word(word: str) -> Option<UnitWord> {
     }
     // Step 3: a long name, without regard to case, singular or plural, possibly prefixed.
     let folded = fold_case(word)
-    if long_reading(folded) is .Some(i) {
+    if long_reading_in(units, folded) is .Some(i) {
         return .Some(UnitWord { unit: UnitRef { unit: i, prefix: NO_PREFIX }, long: true })
     }
     for p in 0..PREFIX_COUNT {
-        let prefix = PREFIXES[p]
-        if folded.len() > prefix.long.len() && folded.starts_with(prefix.long) {
-            let rest: view str = folded[prefix.long.len()..]
-            if long_reading(rest) is .Some(i) && allows(UNITS[i].prefixable, prefix.scale) {
+        let long: view str = prefixes[p].long
+        if folded.len() > long.len() && folded.starts_with(long) {
+            let rest: view str = folded[long.len()..]
+            if long_reading_in(units, rest) is .Some(i) && allows(units[i].prefixable, prefixes[p].scale) {
                 return .Some(UnitWord { unit: UnitRef { unit: i, prefix: p }, long: true })
             }
         }
@@ -236,20 +238,35 @@ pub fn lookup_unit_word(word: str) -> Option<UnitWord> {
 
 /// Unit words for "did you mean" hints (spec §7.2.3), with true for a long name. Unprefixed
 /// symbols and long names first, then prefixed symbols.
-pub fn suggestion_words() -> Vec<(str, bool)> {
+pub fn suggestion_words() -> Vec<(str, bool)> { suggestion_words_near(0, 0xFFFF_FFFF) }
+
+priv fn near_length(w: u64, length: u64, limit: u64) -> bool {
+    if w > length { w - length <= limit } else { length - w <= limit }
+}
+
+/// The words of `suggestion_words` whose length in chars is within `limit` of `length`, in the
+/// same order.
+pub fn suggestion_words_near(length: u64, limit: u64) -> Vec<(str, bool)> {
     let words: Vec<(str, bool)> = []
+    let units = UNITS
+    let prefixes = PREFIXES
     for i in 0..UNIT_COUNT {
-        let u = UNITS[i]
-        for j in 0..u.nsymbols { words.push((u.symbols[j].clone(), false)) }
-        for j in 0..u.nlong { words.push((u.singular[j].clone(), true)) }
+        for j in 0..units[i].nsymbols {
+            if near_length(char_len(units[i].symbols[j]), length, limit) { words.push((units[i].symbols[j].clone(), false)) }
+        }
+        for j in 0..units[i].nlong {
+            if near_length(char_len(units[i].singular[j]), length, limit) { words.push((units[i].singular[j].clone(), true)) }
+        }
     }
     for i in 0..UNIT_COUNT {
-        let u = UNITS[i]
         for p in 0..PREFIX_COUNT {
-            let prefix = PREFIXES[p]
-            if allows(u.prefixable, prefix.scale) {
-                for k in 0..prefix.nsymbols {
-                    for j in 0..u.nsymbols { words.push(("${prefix.symbols[k]}${u.symbols[j]}", false)) }
+            if allows(units[i].prefixable, prefixes[p].scale) {
+                for k in 0..prefixes[p].nsymbols {
+                    for j in 0..units[i].nsymbols {
+                        if near_length(char_len(prefixes[p].symbols[k]) + char_len(units[i].symbols[j]), length, limit) {
+                            words.push(("${prefixes[p].symbols[k]}${units[i].symbols[j]}", false))
+                        }
+                    }
                 }
             }
         }

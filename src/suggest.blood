@@ -23,6 +23,16 @@ pub fn edit_distance(a0: str, b0: str) -> u64 {
     d[a.len() * width + b.len()]
 }
 
+/// The edit distance of `a` and `b`, or 99 when it must be more than `limit`: the lengths
+/// differ by more. The answer is the same as `edit_distance` whenever that is within `limit`.
+pub fn distance_within(a: str, b: str, limit: u64) -> u64 {
+    let n = char_len(a)
+    let m = char_len(b)
+    let gap = if n > m { n - m } else { m - n }
+    if gap > limit { return 99 }
+    edit_distance(a, b)
+}
+
 /// The limit for `word`: 2, but less than its length (so that `x` does not suggest `e`).
 pub fn suggest_limit(word: str) -> u64 {
     let n = char_len(word)
@@ -35,7 +45,7 @@ pub fn closest(word: str, candidates: Vec<str>) -> Option<str> {
     let best_d: u64 = 99
     let best = ""
     for c in candidates {
-        let d = edit_distance(word, c)
+        let d = distance_within(word, c, limit)
         if d > 0 && d <= limit && d < best_d {
             best_d = d
             best = c.clone()
