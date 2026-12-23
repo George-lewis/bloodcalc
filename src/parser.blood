@@ -1,0 +1,1167 @@
+// The parser (spec §2.3–§2.6, §7.3, §7.7, §7.9).
+//
+// Recursive descent, one function per grammar level. Recursion only happens through the
+// constructs that count towards the nesting limit (spec §2.6), so the stack use is bounded.
+// Chains at one level are loops.
+namespace bloodcalc
+
+/// The nesting limit of spec §2.6.
+pub const MAX_NESTING: u64 = 256
+
+/// The shape of a token, for decisions: copyable, without the token's text.
+@derive(Copy, Eq, Show)
+priv enum Tag {
+    End
+    TNumber
+    TVariable
+    TFunction
+    TDollar
+    THash
+    KwTo
+    KwWhere
+    KwWith
+    TWordOp(Op)
+    TOp(Op)
+    TBuiltin
+    TConstant
+    TUnit
+    TPrevious
+    TStatementResult
+    TWord
+    TLParen
+    TRParen
+    TComma
+    TAssign
+    TColon
+    TLBrace
+    TRBrace
+    TSemicolon
+    TArrow
+    TDot
+    TSuperscript
+    TNewline
+    TError
+}
+
+priv fn tag_of(k: TokenKind) -> Tag {
+    match k {
+        .Number(_) => .TNumber
+        .Variable(_) => .TVariable
+        .Function(_) => .TFunction
+        .Dollar => .TDollar
+        .Hash => .THash
+        .KeywordTok(kw) => match kw { .To => .KwTo, .Where => .KwWhere, .With => .KwWith }
+        .WordOp(op) => .TWordOp(op)
+        .OpTok(op) => .TOp(op)
+        .Builtin(_) => .TBuiltin
+        .Constant(_) => .TConstant
+        .Unit(_) => .TUnit
+        .Previous { .. } => .TPrevious
+        .StatementResult(_) => .TStatementResult
+        .Word(_) => .TWord
+        .LParen => .TLParen
+        .RParen => .TRParen
+        .Comma => .TComma
+        .Assign => .TAssign
+        .Colon => .TColon
+        .LBrace => .TLBrace
+        .RBrace => .TRBrace
+        .Semicolon => .TSemicolon
+        .Arrow => .TArrow
+        .Dot => .TDot
+        .Superscript { .. } => .TSuperscript
+        .Newline => .TNewline
+        .Error(_) => .TError
+    }
+}
+
+priv struct Parser {
+    chars: Vec<u32>
+    tokens: Vec<Token>
+    pos: u64
+    /// The end of the last token taken.
+    prev_end: u64
+    /// The number of characters: the position of the end of the statement.
+    end: u64
+    depth: u64
+    open_parens: u64
+}
+
+/// Parses one statement.
+pub fn parse(source: str) -> Stmt fails { Diagnostic } { parse_inner(source, true)? }
+
+/// Parses one statement. With `suggest`, a `;` or line break after a complete statement gets a
+/// hint that shows the input as a block, if that would parse.
+priv fn parse_inner(source: str, suggest: bool) -> Stmt fails { Diagnostic } {
+    if source.trim_start().starts_with(":") { return .CommandStmt(parse_command(source)?) }
+    let all = lex(source)
+    // Line breaks only matter inside a block (spec §2.1).
+    let first: u64 = 0
+    while first < all.len() && all[first].kind == .Newline { first += 1 }
+    let last = all.len()
+    while last > first && all[last - 1].kind == .Newline { last -= 1 }
+    let tokens: Vec<Token> = []
+    let i: u64 = 0
+    for t in move all {
+        if i >= first && i < last { tokens.push(t) }
+        i += 1
+    }
+    let chars = chars_of(source)
+    // `with` and its settings end the statement (spec §2.5.3).
+    let end = chars.len()
+    let settings: Option<Vec<Setting>> = .None
+    let with_span = span(0, 0)
+    if top_level_with(tokens) is .Some(w) {
+        with_span = tokens[w].span
+        tokens.truncate(w)
+        end = with_span.start
+        if tokens.is_empty() {
+            fail diag(.UnexpectedToken, "`with` must follow an expression", with_span).hint("write the settings after the statement, as `pi with precision 5`")
+        }
+        settings = .Some(with_settings(chars, with_span.end)?)
+    }
+    let p = Parser { end, chars, tokens, pos: 0, prev_end: 0, depth: 0, open_parens: 0 }
+    if p.tokens.is_empty() { return .Empty }
+    let stmt = parse_statement(mut p)?
+    let result: Stmt = if move settings is .Some(list) {
+        let allowed = stmt is .ExprStmt(_) | .Assign { .. }
+        if !allowed {
+            fail diag(.UnexpectedToken, "`with` applies only to an expression or an assignment", with_span)
+        }
+        if p.pos < p.tokens.len() { stmt } else { .With { stmt: Box.new(stmt), settings: list } }
+    } else {
+        stmt
+    }
+    let ended = try p.expect_end()
+    if ended is .Err(d) {
+        let t = p.tag(0)
+        if suggest && (t == .TSemicolon || t == .TNewline) {
+            fail d.hint(several_statements_hint(source))
+        }
+        fail d
+    }
+    result
+}
+
+/// The index of the first `with` outside brackets and braces, if any (spec §2.5.3).
+priv fn top_level_with(tokens: Vec<Token>) -> Option<u64> {
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .LParen | .LBrace => depth += 1
+            .RParen | .RBrace => if depth > 0 { depth -= 1 }
+            .KeywordTok(.With) => if depth == 0 { return .Some(i) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// The hint for several statements where one is expected (spec §2.1): the input as a block if
+/// that parses, so that its last item is the result.
+priv fn several_statements_hint(source: str) -> str {
+    let items: Vec<str> = []
+    for line in std.text.lines(source) {
+        let code: str = if (try std.text.split_once(line, "//")) is .Ok(pair) { pair.before.clone() } else { line.clone() }
+        for item in std.text.split(code, ";") {
+            let t = item.trim()
+            if !t.is_empty() { items.push(t) }
+        }
+    }
+    let block = "{ ${std.text.join(items, "; ")} }"
+    let ok = try parse_inner(block, false)
+    if ok.is_ok() {
+        "only one statement runs at a time; write $block to run these as one block"
+    } else {
+        "only one statement runs at a time; `;` and line breaks separate items only inside a block `{ … }`"
+    }
+}
+
+priv fn starts_operand(t: Tag) -> bool {
+    match t {
+        .TNumber | .TConstant | .TVariable | .TPrevious | .TStatementResult | .TFunction | .TBuiltin | .TLParen | .TUnit | .TWord => true
+        _ => false
+    }
+}
+
+priv fn is_integer_literal(lit: NumberLit) -> bool {
+    match lit {
+        .Decimal { frac, exponent, .. } => frac.is_empty() && exponent.is_empty()
+        _ => false
+    }
+}
+
+priv fn plural_s(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+// ---- tokens ----
+
+priv fn Parser.tag(p: Parser, n: u64) -> Tag {
+    let i = p.pos + n
+    if i < p.tokens.len() { tag_of(p.tokens[i].kind) } else { .End }
+}
+
+priv fn Parser.here(p: Parser) -> Span {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].span } else { span(p.end, p.end) }
+}
+
+priv fn Parser.take(mut p: Parser) -> Span {
+    let s = p.tokens[p.pos].span
+    p.pos += 1
+    p.prev_end = s.end
+    s
+}
+
+priv fn Parser.bump(mut p: Parser) { let _ = p.take() }
+
+priv fn Parser.text(p: Parser, s: Span) -> str { text_of(p.chars, s.start, s.end) }
+
+priv fn Parser.from(p: Parser, start: u64) -> Span { span(start, p.prev_end) }
+
+/// The name in the current token, if it is a variable, function or word.
+priv fn Parser.name(p: Parser) -> str {
+    if p.pos >= p.tokens.len() { return "" }
+    match p.tokens[p.pos].kind {
+        .Variable(n) | .Function(n) | .Word(n) => n.clone()
+        _ => ""
+    }
+}
+
+// ---- errors ----
+
+/// An error at the current token. A lexical error there comes first (spec §6.1: the first
+/// error in source order).
+priv fn Parser.error_here(p: Parser, move d: Diagnostic) -> Diagnostic {
+    if p.pos < p.tokens.len() {
+        if p.tokens[p.pos].kind is .Error(lex_error) { return lex_error.clone() }
+    }
+    d
+}
+
+/// The error for a token that cannot come here.
+priv fn Parser.unexpected(p: Parser) -> Diagnostic {
+    let at = p.here()
+    let d = match p.tag(0) {
+        .End => diag(.UnexpectedToken, "unexpected end of the statement", at)
+        .TRParen => {
+            if p.open_parens == 0 {
+                diag(.UnmatchedParen, "unmatched `)`", at)
+            } else {
+                diag(.UnexpectedToken, "unexpected `${p.text(at)}`", at)
+            }
+        }
+        .TNewline => diag(.UnexpectedToken, "unexpected line break", at)
+        // `with` inside brackets or a block (spec §2.5.3).
+        .KwWith => diag(.UnexpectedToken, "unexpected `with`", at).hint("`with` and its settings go at the end of the statement, outside brackets and blocks")
+        _ => diag(.UnexpectedToken, "unexpected `${p.text(at)}`", at)
+    }
+    p.error_here(d)
+}
+
+priv fn Parser.expected_expression(p: Parser) -> Diagnostic {
+    p.error_here(diag(.ExpectedExpression, "expected an expression", p.here()))
+}
+
+priv fn Parser.expect_end(p: Parser) fails { Diagnostic } {
+    match p.tag(0) {
+        .End => {}
+        .KwWhere => fail p.unexpected().hint("`where` can only be used once, at the end of a statement")
+        .TLBrace => fail p.unexpected().hint("a block can only be the whole body of a statement")
+        _ => fail p.unexpected()
+    }
+}
+
+priv fn Parser.enter(mut p: Parser) fails { Diagnostic } {
+    p.depth += 1
+    if p.depth > MAX_NESTING {
+        fail diag(.TooDeep, "expression is nested too deeply (limit $MAX_NESTING)", p.here())
+    }
+}
+
+priv fn Parser.leave(mut p: Parser) { p.depth -= 1 }
+
+// ---- statements (spec §2.5) ----
+
+priv fn parse_statement(mut p: Parser) -> Stmt fails { Diagnostic } {
+    let t0 = p.tag(0)
+    let t1 = p.tag(1)
+    if t0 == .TDollar && t1 == .End {
+        p.bump()
+        return .ListVars
+    }
+    if t0 == .THash && t1 == .End {
+        p.bump()
+        return .ListFuncs
+    }
+    if t0 == .TVariable && t1 == .TAssign {
+        let name = p.name()
+        let name_span = p.take()
+        if name == "ans" { fail diag(.ReservedName, "`$$ans` cannot be assigned", name_span) }
+        p.bump()
+        let body = parse_body(mut p, [])?
+        return .Assign { name, name_span, body }
+    }
+    if t0 == .TFunction && p.is_definition() {
+        let name = p.name()
+        let name_span = p.take()
+        let params = parse_parameters(mut p)?
+        p.bump() // `=`
+        let body = parse_body(mut p, params)?
+        return .Define { name, name_span, params, body }
+    }
+    .ExprStmt(parse_body(mut p, [])?)
+}
+
+/// A function name, then any tokens, then `=`, with no `where` before the `=`.
+priv fn Parser.is_definition(p: Parser) -> bool {
+    for i in (p.pos + 1)..p.tokens.len() {
+        match p.tokens[i].kind {
+            .Assign => return true
+            .KeywordTok(.Where) => return false
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `{ variable }`, or `( [ variable { "," variable } ] )` as the echo writes it (spec §2.7).
+priv fn parse_parameters(mut p: Parser) -> Vec<Param> fails { Diagnostic } {
+    let params: Vec<Param> = []
+    if p.tag(0) == .TLParen {
+        p.bump()
+        if p.tag(0) != .TRParen {
+            loop {
+                parse_parameter(mut p, mut params)?
+                if p.tag(0) != .TComma { break }
+                p.bump()
+            }
+        }
+        if p.tag(0) != .TRParen { fail p.unexpected().hint("expected `)`") }
+        p.bump()
+        if p.tag(0) != .TAssign { fail p.unexpected().hint("expected `=`") }
+        return params
+    }
+    while p.tag(0) != .TAssign { parse_parameter(mut p, mut params)? }
+    params
+}
+
+priv fn parse_parameter(mut p: Parser, mut params: Vec<Param>) fails { Diagnostic } {
+    let at = p.here()
+    let t = p.tag(0)
+    if t != .TVariable {
+        let text = p.text(at)
+        let d = diag(.InvalidParameter, "parameters must be variables", at)
+        let wordlike = t == .TWord || t == .TConstant || t == .TUnit || t == .TBuiltin
+        let wordop = t is .TWordOp(_)
+        let plain = true
+        for c in chars_of(text) {
+            if c != '_' && !is_alnum(c) { plain = false }
+        }
+        if (wordlike || wordop) && plain {
+            fail p.error_here(d.hint("write `$$${text}`"))
+        }
+        fail p.error_here(d)
+    }
+    let name = p.name()
+    for q in params {
+        if q.name == name { fail diag(.DuplicateParameter, "parameter `$$${name}` is listed twice", at) }
+    }
+    params.push(Param { name, span: at })
+    p.bump()
+}
+
+/// A statement body: a block, or an expression with an optional `where` clause.
+priv fn parse_body(mut p: Parser, params: Vec<Param>) -> Body fails { Diagnostic } {
+    let start = p.here().start
+    let body: Body = if p.tag(0) == .TLBrace {
+        parse_block(mut p, start)?
+    } else {
+        let result = parse_expr(mut p)?
+        let bindings: Vec<Binding> = []
+        if p.tag(0) == .KwWhere {
+            p.bump()
+            loop {
+                bindings.push(parse_binding(mut p)?)
+                if p.tag(0) != .TComma { break }
+                p.bump()
+            }
+        }
+        let style: BodyStyle = if bindings.is_empty() { .Plain } else { .Where }
+        Body { bindings, result, style, span: p.from(start) }
+    }
+    check_body(body, params)?
+    body
+}
+
+priv fn parse_binding(mut p: Parser) -> Binding fails { Diagnostic } {
+    if p.tag(0) != .TVariable { fail p.unexpected().hint("expected a binding such as `$$a = 1`") }
+    let name = p.name()
+    let name_span = p.take()
+    if p.tag(0) != .TAssign { fail p.unexpected().hint("expected `=`") }
+    p.bump()
+    let value = parse_expr(mut p)?
+    Binding { name, name_span, value }
+}
+
+priv fn unclosed_block(open: Span) -> Diagnostic { diag(.UnclosedBlock, "this `{` is never closed", open) }
+
+priv fn parse_block(mut p: Parser, start: u64) -> Body fails { Diagnostic } {
+    let open = p.take()
+    let bindings: Vec<Binding> = []
+    let result: Option<Expr> = .None
+    loop {
+        while p.tag(0) == .TSemicolon || p.tag(0) == .TNewline { p.bump() }
+        let t0 = p.tag(0)
+        if t0 == .End { fail unclosed_block(open) }
+        if t0 == .TRBrace {
+            p.bump()
+            break
+        }
+        if t0 == .TVariable && p.tag(1) == .TAssign {
+            bindings.push(parse_binding(mut p)?)
+            match p.tag(0) {
+                .End | .TSemicolon | .TNewline | .TRBrace => {}
+                .KwWhere => fail p.unexpected().hint("`where` cannot be used inside a block")
+                _ => fail p.unexpected()
+            }
+            continue
+        }
+        let e = parse_expr(mut p)?
+        while p.tag(0) == .TSemicolon || p.tag(0) == .TNewline { p.bump() }
+        match p.tag(0) {
+            .End => fail unclosed_block(open)
+            .TRBrace => {
+                p.bump()
+                result = .Some(e)
+                break
+            }
+            .KwWhere => fail p.unexpected().hint("`where` cannot be used inside a block")
+            .KwWith => fail p.unexpected()
+            _ => fail p.unexpected().hint("the result must be the last item of a block")
+        }
+    }
+    let at = p.from(start)
+    let .Some(r) = move result else { fail diag(.BlockNeedsResult, "a block must end with an expression", at) }
+    if p.tag(0) == .KwWhere { fail p.unexpected().hint("a block cannot have a `where` clause") }
+    Body { bindings, result: r, style: .Block, span: at }
+}
+
+// ---- expressions (spec §2.3) ----
+
+/// `conversion = comparison [ ( "to" | "->" ) target ]`
+priv fn parse_expr(mut p: Parser) -> Expr fails { Diagnostic } {
+    let value = parse_comparison(mut p)?
+    if p.tag(0) != .KwTo && p.tag(0) != .TArrow { return value }
+    p.bump()
+    let start = value.span.start
+    let target_start = p.here().start
+    let target = parse_target(mut p, start)?
+    let at = p.from(start)
+    if p.tag(0) == .KwTo || p.tag(0) == .TArrow {
+        fail p.unexpected().hint("conversions cannot be chained; use parentheses")
+    }
+    // `5 °C to K + 0`: `to` is the loosest operator, so nothing can follow its target.
+    if p.tag(0) is .TOp(_) | .TWordOp(_) {
+        fail p.unexpected().hint("`to` applies to everything before it; write (${p.text(at)}) to calculate with the result")
+    }
+    let target_span = span(target_start, p.prev_end)
+    expr(.ConvertExpr { value: Box.new(value), target, target_span }, at)
+}
+
+priv fn cmp_op(t: Tag) -> Option<CmpOp> {
+    match t {
+        .TOp(.Less) => .Some(.Less)
+        .TOp(.LessEq) => .Some(.LessEq)
+        .TOp(.Greater) => .Some(.Greater)
+        .TOp(.GreaterEq) => .Some(.GreaterEq)
+        .TOp(.Equal) => .Some(.Equal)
+        .TOp(.NotEqual) => .Some(.NotEqual)
+        _ => .None
+    }
+}
+
+priv fn add_op(t: Tag) -> Option<ChainOp> {
+    match t {
+        .TOp(.Plus) | .TWordOp(.Plus) => .Some(.Add)
+        .TOp(.Minus) | .TWordOp(.Minus) => .Some(.Sub)
+        _ => .None
+    }
+}
+
+priv fn mul_op(t: Tag) -> Option<ChainOp> {
+    match t {
+        .TOp(.Times) | .TWordOp(.Times) | .TDot => .Some(.Mul)
+        .TOp(.Divide) | .TWordOp(.Divide) => .Some(.Div)
+        .TOp(.Modulo) | .TWordOp(.Modulo) => .Some(.Mod)
+        _ => .None
+    }
+}
+
+priv fn parse_comparison(mut p: Parser) -> Expr fails { Diagnostic } {
+    let lhs = parse_sum(mut p)?
+    let .Some(op) = cmp_op(p.tag(0)) else { return lhs }
+    let op_span = p.take()
+    let rhs = parse_sum(mut p)?
+    if cmp_op(p.tag(0)).is_some() { fail p.unexpected().hint("comparisons cannot be chained") }
+    let at = span(lhs.span.start, rhs.span.end)
+    expr(.CompareExpr { op, op_span, lhs: Box.new(lhs), rhs: Box.new(rhs) }, at)
+}
+
+priv fn make_chain(move first: Expr, move rest: Vec<Link>) -> Expr {
+    if rest.is_empty() { return first }
+    let at = span(first.span.start, rest[rest.len() - 1].operand.span.end)
+    expr(.ChainExpr { first: Box.new(first), rest }, at)
+}
+
+priv fn parse_sum(mut p: Parser) -> Expr fails { Diagnostic } {
+    let first = parse_product(mut p)?
+    let rest: Vec<Link> = []
+    while add_op(p.tag(0)) is .Some(op) {
+        let op_span = p.take()
+        let operand = parse_product(mut p)?
+        rest.push(Link { op, style: .Explicit, op_span, operand })
+    }
+    make_chain(first, rest)
+}
+
+priv fn parse_product(mut p: Parser) -> Expr fails { Diagnostic } {
+    let first = parse_signed(mut p)?
+    let rest: Vec<Link> = []
+    loop {
+        if mul_op(p.tag(0)) is .Some(op) {
+            let op_span = p.take()
+            let operand = parse_signed(mut p)?
+            rest.push(Link { op, style: .Explicit, op_span, operand })
+        } else if starts_operand(p.tag(0)) {
+            let operand = parse_application(mut p)?
+            let op_span = operand.span
+            rest.push(Link { op: .Mul, style: .Implicit, op_span, operand })
+        } else {
+            break
+        }
+    }
+    make_chain(first, rest)
+}
+
+/// `signed = { "+" | "-" } application`
+priv fn parse_signed(mut p: Parser) -> Expr fails { Diagnostic } {
+    let op: Sign = match p.tag(0) {
+        .TOp(.Plus) => .Plus
+        .TOp(.Minus) => .Minus
+        _ => return parse_application(mut p)?
+    }
+    p.enter()?
+    let start = p.take().start
+    let operand = parse_signed(mut p)?
+    p.leave()
+    let at = span(start, operand.span.end)
+    expr(.Prefix { op, operand: Box.new(operand) }, at)
+}
+
+/// `application = fn_name signed | power`, where the `fn_name` is followed by a token that can
+/// start an operand, other than `(` (spec §2.3). After a builtin name, a sign also starts the
+/// argument (`sin -x`, `√ -4`, spec §2.3.1, §2.4.2).
+priv fn parse_application(mut p: Parser) -> Expr fails { Diagnostic } {
+    let t0 = p.tag(0)
+    let t1 = p.tag(1)
+    let is_application = if t0 == .TBuiltin && (t1 == .TOp(.Plus) || t1 == .TOp(.Minus)) {
+        true
+    } else if t0 == .TBuiltin || t0 == .TFunction {
+        starts_operand(t1) && t1 != .TLParen
+    } else {
+        false
+    }
+    if !is_application { return parse_power(mut p)? }
+    p.enter()?
+    let callee = parse_callee(mut p)
+    let callee_span = p.prev_end_span()
+    let arg = parse_signed(mut p)?
+    p.leave()
+    let at = span(callee_span.start, arg.span.end)
+    make_call(callee, callee_span, [arg], .ParenLess, at)?
+}
+
+/// The span of the token just taken.
+priv fn Parser.prev_end_span(p: Parser) -> Span { p.tokens[p.pos - 1].span }
+
+priv fn parse_callee(mut p: Parser) -> Callee {
+    let c: Callee = match p.tokens[p.pos].kind {
+        .Builtin(f) => .Builtin(f)
+        .Function(n) => .User(n.clone())
+        _ => .User("")
+    }
+    p.bump()
+    c
+}
+
+priv fn superscript_expr(negative: bool, move digits: str, at: Span) -> Expr {
+    let number = expr(.Number(.Decimal { int: digits, frac: "", exponent: "" }), at)
+    if !negative { return number }
+    expr(.Prefix { op: .Minus, operand: Box.new(number) }, at)
+}
+
+/// `power = postfix [ "^" signed | superscript_power ]`
+priv fn parse_power(mut p: Parser) -> Expr fails { Diagnostic } {
+    let base = parse_postfix(mut p)?
+    let t = p.tag(0)
+    if t == .TOp(.Power) || t == .TWordOp(.Power) {
+        p.enter()?
+        p.bump()
+        let exponent = parse_signed(mut p)?
+        p.leave()
+        let at = span(base.span.start, exponent.span.end)
+        return expr(.PowerExpr { base: Box.new(base), exponent: Box.new(exponent), style: .Caret }, at)
+    }
+    if t == .TSuperscript {
+        let negative: bool = false
+        let digits: str = ""
+        if p.tokens[p.pos].kind is .Superscript { negative: n, digits: d } {
+            negative = n
+            digits = d.clone()
+        }
+        let s = p.take()
+        let exponent = superscript_expr(negative, digits, s)
+        let at = span(base.span.start, exponent.span.end)
+        return expr(.PowerExpr { base: Box.new(base), exponent: Box.new(exponent), style: .Superscript }, at)
+    }
+    base
+}
+
+priv fn parse_postfix(mut p: Parser) -> Expr fails { Diagnostic } {
+    let operand = parse_primary(mut p)?
+    let count: u64 = 0
+    while p.tag(0) == .TOp(.Factorial) {
+        p.bump()
+        count += 1
+    }
+    if count == 0 { return operand }
+    let at = p.from(operand.span.start)
+    expr(.Factorial { operand: Box.new(operand), count }, at)
+}
+
+priv fn parse_primary(mut p: Parser) -> Expr fails { Diagnostic } {
+    let start = p.here().start
+    let t = p.tag(0)
+    let kind: ExprKind = match t {
+        .End => fail p.expected_expression()
+        .TNumber => {
+            let lit: NumberLit = if p.tokens[p.pos].kind is .Number(l) { l.clone() } else { .Decimal { int: "0", frac: "", exponent: "" } }
+            let number_span = p.take()
+            if p.tag(0) == .TUnit {
+                let units = parse_unit_seq(mut p)
+                .Quantity(QuantityLit { number: lit, number_span, units })
+            } else {
+                .Number(lit)
+            }
+        }
+        .TUnit => .UnitOperand(parse_unit_use(mut p))
+        .TConstant => {
+            let c: Const = if p.tokens[p.pos].kind is .Constant(c) { c } else { .Pi }
+            p.bump()
+            .Constant(c)
+        }
+        .TVariable => {
+            let name = p.name()
+            p.bump()
+            .Variable(name)
+        }
+        .TStatementResult => {
+            let n: u64 = if p.tokens[p.pos].kind is .StatementResult(n) { n } else { 0 }
+            p.bump()
+            .StatementResult(n)
+        }
+        .TPrevious => {
+            let back: u64 = 1
+            let bare: bool = false
+            if p.tokens[p.pos].kind is .Previous { back: b, bare: x } {
+                back = b
+                bare = x
+            }
+            p.bump()
+            .Previous { back, bare }
+        }
+        .TLParen => {
+            p.enter()?
+            let open = p.take()
+            p.open_parens += 1
+            let inner = parse_expr(mut p)?
+            p.close_paren(open)?
+            p.open_parens -= 1
+            p.leave()
+            .Group(Box.new(inner))
+        }
+        .TBuiltin | .TFunction => {
+            let callee = parse_callee(mut p)
+            let callee_span = p.prev_end_span()
+            if p.tag(0) == .TLParen { return parse_call_with_parens(mut p, callee, callee_span)? }
+            return make_call(callee, callee_span, [], .Bare, callee_span)?
+        }
+        .TWord => fail p.unknown_name(p.name())
+        .TRParen => {
+            if p.open_parens == 0 { fail p.unexpected() }
+            fail p.expected_expression()
+        }
+        .TAssign | .TRBrace | .TSemicolon | .TComma | .TDollar | .THash => fail p.unexpected()
+        .TLBrace => fail p.unexpected().hint("a block can only be the whole body of a statement")
+        _ => fail p.expected_expression()
+    }
+    expr(kind, p.from(start))
+}
+
+priv fn Parser.close_paren(mut p: Parser, open: Span) fails { Diagnostic } {
+    match p.tag(0) {
+        .TRParen => { p.bump() }
+        .End => fail diag(.UnclosedParen, "this `(` is never closed", open)
+        _ => fail p.unexpected()
+    }
+}
+
+priv fn parse_call_with_parens(mut p: Parser, move callee: Callee, callee_span: Span) -> Expr fails { Diagnostic } {
+    p.enter()?
+    let open = p.take()
+    p.open_parens += 1
+    let args: Vec<Expr> = []
+    if p.tag(0) != .TRParen {
+        loop {
+            args.push(parse_expr(mut p)?)
+            if p.tag(0) != .TComma { break }
+            p.bump()
+        }
+    }
+    p.close_paren(open)?
+    p.open_parens -= 1
+    p.leave()
+    let at = p.from(callee_span.start)
+    make_call(callee, callee_span, args, .Parens, at)?
+}
+
+priv fn Parser.unknown_name(p: Parser, word: str) -> Diagnostic {
+    let at = p.here()
+    let d = diag(.UnknownName, "unknown name `$word`", at)
+    // `0XFF`: an uppercase prefix right after a `0` (spec §2.2.2).
+    let after_zero = false
+    if p.pos > 0 && p.tokens[p.pos - 1].span.end == at.start {
+        if p.tokens[p.pos - 1].kind is .Number(.Decimal { int, frac, exponent }) {
+            after_zero = int == "0" && frac.is_empty() && exponent.is_empty()
+        }
+    }
+    let cs = chars_of(word)
+    let radix: u64 = 0
+    if !cs.is_empty() {
+        if cs[0] == 'X' { radix = 16 } else if cs[0] == 'O' { radix = 8 } else if cs[0] == 'B' { radix = 2 }
+    }
+    if after_zero && radix > 0 && cs.len() > 1 {
+        let ok = true
+        for i in 1..cs.len() {
+            if cs[i] != '_' && digit_value(cs[i]) >= radix { ok = false }
+        }
+        if ok {
+            let prefix = char_text(ascii_lower(cs[0]))
+            let rest = text_of(cs, 1, cs.len())
+            return d.hint("write `0$prefix$rest`")
+        }
+    }
+    if unknown_suggestion(word) is .Some(s) { return d.hint("did you mean `$s`?") }
+    d
+}
+
+// ---- units (spec §7.3.2, §7.7) ----
+
+/// Takes the current token, a unit word.
+priv fn parse_unit_use(mut p: Parser) -> UnitUse {
+    let word: UnitWord = if p.tokens[p.pos].kind is .Unit(w) { w } else { UnitWord { unit: UnitRef { unit: 0, prefix: NO_PREFIX }, long: false } }
+    let s = p.take()
+    UnitUse { word, written: p.text(s) }
+}
+
+/// `unit_seq = unit_factor { [ "·" | "⋅" ] unit_factor | "/" unit_factor }`. The current token
+/// is a unit.
+priv fn parse_unit_seq(mut p: Parser) -> Vec<UnitFactor> {
+    let units: Vec<UnitFactor> = []
+    let divide = false
+    while p.tag(0) == .TUnit {
+        let start = p.here().start
+        let unit = parse_unit_use(mut p)
+        let power = parse_unit_power(mut p)
+        units.push(UnitFactor { unit, divide, power, span: p.from(start) })
+        let next_is_unit = p.tag(1) == .TUnit
+        divide = false
+        let t = p.tag(0)
+        if t == .TUnit {
+            continue
+        } else if t == .TDot && next_is_unit {
+            p.bump()
+        } else if t == .TOp(.Divide) && next_is_unit && p.text(p.here()) == "/" {
+            p.bump()
+            divide = true
+        } else {
+            break
+        }
+    }
+    units
+}
+
+/// `unit_power = "^" [ "-" ] digits | superscript_power`
+priv fn parse_unit_power(mut p: Parser) -> Option<UnitPower> {
+    let t = p.tag(0)
+    if t == .TSuperscript {
+        let power: Option<UnitPower> = if p.tokens[p.pos].kind is .Superscript { negative, digits } {
+            .Some(UnitPower { negative, digits: digits.clone(), style: .Superscript })
+        } else {
+            .None
+        }
+        p.bump()
+        return power
+    }
+    // Every spelling of power (`^`, `**`, `pow`), as everywhere else (spec §4.1). The echo
+    // writes `^`, so this keeps the round trip exact (spec §2.7).
+    if t == .TOp(.Power) || t == .TWordOp(.Power) {
+        let negative = p.tag(1) == .TOp(.Minus)
+        let digits_at: u64 = if negative { 2 } else { 1 }
+        let i = p.pos + digits_at
+        if i >= p.tokens.len() { return .None }
+        let digits: str = ""
+        if p.tokens[i].kind is .Number(lit) {
+            // A decimal literal with a whole value (`2`, `2.0`, `1e3`), so that the echo's
+            // superscript form reads back the same (spec §2.7).
+            if !(lit is .Decimal { .. }) { return .None }
+            digits = literal_text(lit)
+        } else {
+            return .None
+        }
+        if !all_digits(digits) { return .None }
+        for _ in 0..(digits_at + 1) { p.bump() }
+        return .Some(UnitPower { negative, digits, style: .Caret })
+    }
+    .None
+}
+
+priv const TARGET_HELP: str = "`to` needs a unit, `best`, `base`, `written` or a base such as `hex`"
+
+/// `target = "written" | "best" | "base" | temperature | base_target | unit_target`
+priv fn parse_target(mut p: Parser, conversion_start: u64) -> Target fails { Diagnostic } {
+    match p.tag(0) {
+        .TWord => {
+            let word = p.name()
+            let target: Target = match fold_case(word) {
+                "written" => .Written
+                "best" => .Best
+                "base" => .Base
+                "hex" => .Hex
+                "oct" => .Oct
+                "bin" => .Bin
+                "dec" => .Dec
+                "radix" => {
+                    p.bump()
+                    return parse_radix(mut p)?
+                }
+                _ => fail p.unknown_name(word)
+            }
+            p.bump()
+            target
+        }
+        .TUnit => .Units { number: .None, units: parse_unit_seq(mut p) }
+        .TNumber => {
+            let lit: NumberLit = if p.tokens[p.pos].kind is .Number(l) { l.clone() } else { .Decimal { int: "0", frac: "", exponent: "" } }
+            if p.tag(1) != .TUnit {
+                p.bump()
+                fail diag(.InvalidConversion, TARGET_HELP, p.from(conversion_start))
+            }
+            p.bump()
+            .Units { number: .Some(lit), units: parse_unit_seq(mut p) }
+        }
+        _ => {
+            let stop = std.num.max(p.here().end, p.prev_end)
+            fail p.error_here(diag(.InvalidConversion, TARGET_HELP, span(conversion_start, stop)))
+        }
+    }
+}
+
+priv fn parse_radix(mut p: Parser) -> Target fails { Diagnostic } {
+    let at = p.here()
+    let radix: u64 = 0
+    if p.pos < p.tokens.len() {
+        if p.tokens[p.pos].kind is .Number(lit) {
+            if is_integer_literal(lit) {
+                if lit is .Decimal { int, .. } {
+                    let n = std.num.parse_u64(int) ?? 0
+                    if n >= 2 && n <= 36 { radix = n }
+                }
+            }
+        }
+    }
+    if radix == 0 {
+        let got = if p.tag(0) == .End { "nothing" } else { "`${p.text(at)}`" }
+        fail p.error_here(diag(.InvalidArgument, "radix must be an integer from 2 to 36, got $got", at))
+    }
+    p.bump()
+    .Radix(radix)
+}
+
+/// Builds a call and checks the arity of a builtin (spec §6.1: before evaluation).
+priv fn make_call(move callee: Callee, callee_span: Span, move args: Vec<Expr>, style: CallStyle, at: Span) -> Expr fails { Diagnostic } {
+    if callee is .Builtin(f) { check_arity(f, args.len(), style, at)? }
+    expr(.CallExpr(Call { callee, callee_span, args, style }), at)
+}
+
+priv fn check_arity(f: Func, got: u64, style: CallStyle, at: Span) fails { Diagnostic } {
+    let name = f.name()
+    let a = f.arity()
+    let n = a.n
+    let ok = if a.at_least { got >= n } else { got == n }
+    if ok { return }
+    let message = if a.at_least {
+        "$name takes at least $n argument${plural_s(n)}, got $got"
+    } else {
+        "$name takes $n argument${plural_s(n)}, got $got"
+    }
+    let d = diag(.Arity, message, at)
+    if style != .Parens {
+        let params: Vec<str> = []
+        for i in 0..n {
+            let c: u32 = 'a'
+            params.push(char_text(c + i.to_u32()))
+        }
+        fail d.hint("write `$name(${std.text.join(params, ", ")})`")
+    }
+    fail d
+}
+
+/// The closest builtin or unit word (spec §6.1, §7.2.3).
+priv fn unknown_suggestion(word: str) -> Option<str> {
+    let folded = fold_case(word)
+    let limit = suggest_limit(word)
+    let best_d: u64 = 99
+    let best = ""
+    for f in ALL_FUNCS {
+        let d = edit_distance(folded, f.name())
+        if d > 0 && d <= limit && d < best_d {
+            best_d = d
+            best = f.name()
+        }
+        if f.alias() != "" {
+            let d2 = edit_distance(folded, f.alias())
+            if d2 > 0 && d2 <= limit && d2 < best_d {
+                best_d = d2
+                best = f.alias()
+            }
+        }
+    }
+    for name in CONSTANT_NAMES {
+        let d = edit_distance(folded, name)
+        if d > 0 && d <= limit && d < best_d {
+            best_d = d
+            best = name.clone()
+        }
+    }
+    for name in WORD_OPS {
+        let d = edit_distance(folded, name)
+        if d > 0 && d <= limit && d < best_d {
+            best_d = d
+            best = name.clone()
+        }
+    }
+    for w in suggestion_words() {
+        let d = if w.1 { edit_distance(folded, w.0) } else { edit_distance(word, w.0) }
+        if d > 0 && d <= limit && d < best_d {
+            best_d = d
+            best = w.0.clone()
+        }
+    }
+    if best_d == 99 { .None } else { .Some(best) }
+}
+
+// ---- checks on a parsed body (spec §2.5.2, §7.9) ----
+
+priv fn check_body(body: Body, params: Vec<Param>) fails { Diagnostic } {
+    let a = check_bindings(body, params)
+    let b = check_temperature(body)
+    // Report the first one in source order (spec §6.1).
+    if move a is .Some(x) {
+        if move b is .Some(y) {
+            if y.span.start < x.span.start { fail y }
+        }
+        fail x
+    }
+    if move b is .Some(y) { fail y }
+}
+
+priv fn names_contain(names: Vec<str>, from: u64, to: u64, name: str) -> bool {
+    for i in from..to {
+        if names[i] == name { return true }
+    }
+    false
+}
+
+/// The first variable in `e`, in source order, that is bound at or after binding `i` and not
+/// before it.
+priv fn used_before_bound(e: Expr, names: Vec<str>, i: u64) -> Option<Diagnostic> {
+    if e.kind is .Variable(v) {
+        if names_contain(names, i, names.len(), v) && !names_contain(names, 0, i, v) {
+            return .Some(diag(.UsedBeforeBound, "local `$$${v}` is used before it is bound", e.span).hint("move the binding of $$${v} earlier"))
+        }
+        return .None
+    }
+    match e.kind {
+        .Group(inner) => return used_before_bound(inner.view(), names, i)
+        .CallExpr(call) => {
+            for a in call.args {
+                let r = used_before_bound(a, names, i)
+                if r.is_some() { return r }
+            }
+        }
+        .Prefix { operand, .. } => return used_before_bound(operand.view(), names, i)
+        .Factorial { operand, .. } => return used_before_bound(operand.view(), names, i)
+        .PowerExpr { base, exponent, .. } => {
+            let r = used_before_bound(base.view(), names, i)
+            if r.is_some() { return r }
+            return used_before_bound(exponent.view(), names, i)
+        }
+        .ChainExpr { first, rest } => {
+            let r = used_before_bound(first.view(), names, i)
+            if r.is_some() { return r }
+            for l in rest {
+                let r2 = used_before_bound(l.operand, names, i)
+                if r2.is_some() { return r2 }
+            }
+        }
+        .CompareExpr { lhs, rhs, .. } => {
+            let r = used_before_bound(lhs.view(), names, i)
+            if r.is_some() { return r }
+            return used_before_bound(rhs.view(), names, i)
+        }
+        .ConvertExpr { value, .. } => return used_before_bound(value.view(), names, i)
+        _ => {}
+    }
+    .None
+}
+
+priv fn check_bindings(body: Body, params: Vec<Param>) -> Option<Diagnostic> {
+    let names: Vec<str> = []
+    for b in body.bindings { names.push(b.name.clone()) }
+    for i in 0..body.bindings.len() {
+        let b = body.bindings[i]
+        let name = b.name
+        if name == "ans" { return .Some(diag(.ReservedName, "`$$ans` cannot be assigned", b.name_span)) }
+        for q in params {
+            if q.name == name { return .Some(diag(.DuplicateBinding, "`$$${name}` is already a parameter", b.name_span)) }
+        }
+        if names_contain(names, 0, i, name) {
+            return .Some(diag(.DuplicateBinding, "`$$${name}` is bound twice", b.name_span))
+        }
+        let found = used_before_bound(b.value, names, i)
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+priv fn is_temperature_use(u: UnitUse) -> bool { u.word.unit.is_temperature() }
+
+/// `20 °C` or `-40 °F`: a temperature scale may be used only in this form, as a whole value or
+/// as the left side of `to` (spec §7.9).
+priv fn is_temperature_literal(e: Expr) -> bool {
+    match e.kind {
+        .Quantity(q) => q.units.len() == 1 && is_temperature_use(q.units[0].unit) && q.units[0].power.is_none()
+        .Prefix { operand, .. } => is_temperature_literal(operand.view())
+        _ => false
+    }
+}
+
+priv fn temperature_error(u: UnitUse, at: Span, literal: Option<view Expr>) -> Diagnostic {
+    let symbol = u.word.unit.symbol()
+    let hint = if literal is .Some(e) {
+        "convert it to kelvin first: (${expr_text(e)} to K)"
+    } else {
+        "write a number with the scale, such as (20 $symbol to K)"
+    }
+    diag(.TemperatureContext, "$symbol is a temperature scale, not a unit, so it cannot be used in a calculation", at).hint(hint)
+}
+
+priv fn check_temperature(body: Body) -> Option<Diagnostic> {
+    if body.style == .Where {
+        let r = check_temperature_top(body.result)
+        if r.is_some() { return r }
+    }
+    for b in body.bindings {
+        let r = check_temperature_top(b.value)
+        if r.is_some() { return r }
+    }
+    if body.style != .Where { return check_temperature_top(body.result) }
+    .None
+}
+
+priv fn check_temperature_top(e: Expr) -> Option<Diagnostic> {
+    if is_temperature_literal(e) { return .None }
+    check_temperature_expr(e)
+}
+
+/// The first use of `°C` or `°F` outside the places of spec §7.9.
+priv fn check_temperature_expr(e: Expr) -> Option<Diagnostic> {
+    match e.kind {
+        // `-40 °F` inside a calculation: the error and its hint keep the sign.
+        .Prefix { operand, .. } => {
+            if is_temperature_literal(e) {
+                if operand.view().kind is .Quantity(q) {
+                    if q.units.len() == 1 { return .Some(temperature_error(q.units[0].unit, e.span, .Some(e))) }
+                }
+                return .None
+            }
+        }
+        .Quantity(q) => {
+            for u in q.units {
+                if is_temperature_use(u.unit) { return .Some(temperature_error(u.unit, e.span, .Some(e))) }
+            }
+        }
+        .UnitOperand(u) => {
+            if is_temperature_use(u) { return .Some(temperature_error(u, e.span, .None)) }
+        }
+        .ConvertExpr { value, target, .. } => {
+            let v = value.view()
+            if !is_temperature_literal(v) {
+                let r = check_temperature_expr(v)
+                if r.is_some() { return r }
+            }
+            if target is .Units { number, units } {
+                let alone = number.is_none() && units.len() == 1
+                for u in units {
+                    if is_temperature_use(u.unit) && !(alone && u.power.is_none()) {
+                        return .Some(temperature_error(u.unit, u.span, .None))
+                    }
+                }
+            }
+            return .None
+        }
+        _ => {}
+    }
+    match e.kind {
+        .Group(inner) => return check_temperature_expr(inner.view())
+        .CallExpr(call) => {
+            for a in call.args {
+                let r = check_temperature_expr(a)
+                if r.is_some() { return r }
+            }
+        }
+        .Prefix { operand, .. } => return check_temperature_expr(operand.view())
+        .Factorial { operand, .. } => return check_temperature_expr(operand.view())
+        .PowerExpr { base, exponent, .. } => {
+            let r = check_temperature_expr(base.view())
+            if r.is_some() { return r }
+            return check_temperature_expr(exponent.view())
+        }
+        .ChainExpr { first, rest } => {
+            let r = check_temperature_expr(first.view())
+            if r.is_some() { return r }
+            for l in rest {
+                let r2 = check_temperature_expr(l.operand)
+                if r2.is_some() { return r2 }
+            }
+        }
+        .CompareExpr { lhs, rhs, .. } => {
+            let r = check_temperature_expr(lhs.view())
+            if r.is_some() { return r }
+            return check_temperature_expr(rhs.view())
+        }
+        .ConvertExpr { value, .. } => return check_temperature_expr(value.view())
+        _ => {}
+    }
+    .None
+}

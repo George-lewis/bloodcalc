@@ -1,0 +1,270 @@
+// Command lines (spec §2.5.1, §3.9). Commands do not use the expression lexer.
+namespace bloodcalc
+
+/// The commands the session carries out (spec §3.9). Others are passed to the caller.
+pub const SESSION_COMMANDS: [str; 5] = ["vars", "funcs", "unset", "reset", "set"]
+
+/// The *unknown command* error for `:name` at `at`, with a hint for a close name among the
+/// session's commands and `others` (spec §6.1).
+pub fn unknown_command(name: str, at: Span, others: Vec<str>) -> Diagnostic {
+    let d = diag(.UnknownCommand, "unknown command `:$name`", at)
+    let candidates: Vec<str> = []
+    for c in SESSION_COMMANDS { candidates.push(c.clone()) }
+    for c in others { candidates.push(c.clone()) }
+    if closest(name.lower(), candidates) is .Some(s) {
+        return d.hint("did you mean `:$s`?")
+    }
+    d
+}
+
+/// A whitespace-separated word of a command line, with its char span.
+priv struct Arg {
+    text: str
+    at: Span
+}
+
+/// The end of the arguments: a `//` comment, or the end of the line.
+priv fn line_end(cs: [u32], from: u64) -> u64 {
+    let i = from
+    while i < cs.len() {
+        if cs[i] == '/' && i + 1 < cs.len() && cs[i + 1] == '/' { return i }
+        i += 1
+    }
+    cs.len()
+}
+
+priv fn words_in(cs: [u32], from: u64, to: u64) -> Vec<Arg> {
+    let args: Vec<Arg> = []
+    let i = from
+    while i < to {
+        if is_ws(cs[i]) {
+            i += 1
+            continue
+        }
+        let s = i
+        while i < to && !is_ws(cs[i]) { i += 1 }
+        args.push(Arg { text: text_of(cs, s, i), at: span(s, i) })
+    }
+    args
+}
+
+/// The settings after `with`, which ends at `start` in `cs` (spec §2.5.3): `name value` pairs
+/// separated by commas, up to a `//` comment or the end.
+pub fn with_settings(cs: [u32], start: u64) -> Vec<Setting> fails { Diagnostic } {
+    let end_all = line_end(cs, start)
+    let out: Vec<Setting> = []
+    let group_start = start
+    loop {
+        let group_end = end_all
+        for i in group_start..end_all {
+            if cs[i] == ',' {
+                group_end = i
+                break
+            }
+        }
+        let args = words_in(cs, group_start, group_end)
+        let end = span(group_end, group_end)
+        if args.is_empty() {
+            fail diag(.InvalidArgument, "expected a setting, such as `precision 5`", end)
+        }
+        let folded = args[0].text.lower()
+        if folded == "seed" || folded == "show_inputs" {
+            fail diag(.InvalidArgument, "`with` cannot change `$folded`", args[0].at).hint("`:set $folded` changes it for the session")
+        }
+        if set_command(args, end, "with")? is .Set(s) { out.push(s) }
+        if group_end == end_all { return out }
+        group_start = group_end + 1
+    }
+}
+
+/// Parses a line whose first non-whitespace character is `:`.
+pub fn parse_command(source: str) -> Command fails { Diagnostic } {
+    let cs = chars_of(source)
+    let colon: u64 = 0
+    for i in 0..cs.len() {
+        if cs[i] == ':' {
+            colon = i
+            break
+        }
+    }
+    let name_end = cs.len()
+    for i in (colon + 1)..cs.len() {
+        if !is_ascii_alpha(cs[i]) {
+            name_end = i
+            break
+        }
+    }
+    let name = text_of(cs, colon + 1, name_end)
+    let name_span = span(colon, name_end)
+    // The arguments run up to a `//` comment or the end of the line.
+    let stop_all = line_end(cs, name_end)
+    let args = words_in(cs, name_end, stop_all)
+    let end = span(stop_all, stop_all)
+    let folded = name.lower()
+    let command: Command = match folded {
+        "vars" => .Vars
+        "funcs" => .Funcs
+        "reset" => .Reset
+        "unset" => return unset_command(args, end)?
+        "set" => return set_command(args, end, ":set")?
+        "unit" | "units" | "" => fail unknown_command(name, name_span, [])
+        _ => {
+            // Another command is for the program around the session (spec §3.9). Its argument
+            // is the rest of the line, so it may hold spaces (spec §2.5.1).
+            let start = stop_all
+            for i in name_end..stop_all {
+                if !is_ws(cs[i]) {
+                    start = i
+                    break
+                }
+            }
+            let stop = start
+            let j = stop_all
+            while j > start {
+                if !is_ws(cs[j - 1]) {
+                    stop = j
+                    break
+                }
+                j -= 1
+            }
+            return .Other { name, name_span, argument: text_of(cs, start, stop), argument_span: span(start, stop) }
+        }
+    }
+    no_more(args, 0)?
+    command
+}
+
+priv fn no_more(args: Vec<Arg>, used: u64) fails { Diagnostic } {
+    if args.len() > used {
+        fail diag(.InvalidArgument, "unexpected argument `${args[used].text}`", args[used].at)
+    }
+}
+
+/// True if `s` is an identifier (spec §2.2.3).
+pub fn is_ident(s: str) -> bool {
+    let cs = chars_of(s)
+    if cs.is_empty() || !is_ident_start(cs[0]) { return false }
+    for i in 1..cs.len() {
+        if !is_ident_continue(cs[i]) { return false }
+    }
+    true
+}
+
+priv fn unset_command(args: Vec<Arg>, end: Span) -> Command fails { Diagnostic } {
+    if args.is_empty() {
+        fail diag(.InvalidArgument, "`:unset` needs at least one variable or function", end)
+    }
+    let names: Vec<NamedArg> = []
+    for a in args {
+        let rest: str = if a.text.len() > 1 { a.text[1..].clone() } else { "" }
+        if a.text.starts_with("$") && is_ident(rest) {
+            names.push(NamedArg { name: .VariableName(rest), span: a.at })
+        } else if a.text.starts_with("#") && is_ident(rest) {
+            names.push(NamedArg { name: .FunctionName(rest), span: a.at })
+        } else {
+            fail diag(.InvalidArgument, "`${a.text}` is not a variable or a function", a.at)
+        }
+    }
+    .Unset(names)
+}
+
+/// A setting whose value is one of a few words, or `.None` if `word` is not one of them.
+priv fn word_setting(name: str, word: str) -> Option<Setting> {
+    match name {
+        "display" => match word { "decimal" => .Some(.DisplaySet(.Decimal)), "fraction" => .Some(.DisplaySet(.Fraction)), _ => .None }
+        "exponent" => match word { "e" => .Some(.ExponentSet(.E)), "power" => .Some(.ExponentSet(.Power)), _ => .None }
+        "units" => match word { "written" => .Some(.Units(.Written)), "best" => .Some(.Units(.Best)), "base" => .Some(.Units(.Base)), _ => .None }
+        "compare" => match word { "tolerant" => .Some(.CompareSet(.Tolerant)), "strict" => .Some(.CompareSet(.Strict)), _ => .None }
+        "polar" => match word { "off" => .Some(.PolarSet(.Off)), "angle" => .Some(.PolarSet(.Angle)), "exp" => .Some(.PolarSet(.Exp)), _ => .None }
+        _ => {
+            if word == "on" || word == "off" {
+                if name == "complex" { .Some(.Complex(word == "on")) } else { .Some(.ShowInputs(word == "on")) }
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// The words a word setting takes.
+priv fn word_options(name: str) -> Vec<str> {
+    match name {
+        "display" => ["decimal", "fraction"]
+        "exponent" => ["e", "power"]
+        "units" => ["written", "best", "base"]
+        "compare" => ["tolerant", "strict"]
+        "polar" => ["off", "angle", "exp"]
+        _ => ["on", "off"]
+    }
+}
+
+priv fn choice_error(name: str, options: Vec<str>, value: Arg) -> Diagnostic {
+    let quoted: Vec<str> = []
+    for o in options { quoted.push("`$o`") }
+    let list = std.text.join(quoted, ", ")
+    diag(.InvalidArgument, "$name must be one of $list, got `${value.text}`", value.at)
+}
+
+priv fn number_setting(name: str, range: (u64, u64), value: Arg) -> u64 fails { Diagnostic } {
+    let lo = range.0
+    let hi = range.1
+    if !all_digits(value.text) {
+        fail diag(.InvalidArgument, "$name must be a whole number, got `${value.text}`", value.at)
+    }
+    let n = std.num.parse_u64(value.text) catch {
+        _ => fail diag(.InvalidArgument, "$name must be between $lo and $hi, got ${value.text}", value.at)
+    }
+    if n < lo || n > hi {
+        fail diag(.InvalidArgument, "$name must be between $lo and $hi, got ${value.text}", value.at)
+    }
+    n
+}
+
+/// `:set` and its arguments, or one setting after `with` (`by` names which, for messages).
+priv fn set_command(args: Vec<Arg>, end: Span, by: str) -> Command fails { Diagnostic } {
+    if args.is_empty() { return .ShowSettings }
+    let name_arg = args[0]
+    let name = name_arg.text.lower()
+    let known = false
+    let names: Vec<str> = []
+    for n in SETTING_NAMES {
+        if n == name { known = true }
+        names.push(n.clone())
+    }
+    if !known {
+        let d = diag(.InvalidArgument, "unknown setting `${name_arg.text}`", name_arg.at)
+        if closest(name, names) is .Some(s) { fail d.hint("did you mean `$s`?") }
+        fail d
+    }
+    if args.len() < 2 {
+        fail diag(.InvalidArgument, "`$by $name` needs a value", end)
+    }
+    let value = args[1]
+    let word = value.text.lower()
+    let setting: Setting = match name {
+        "display" | "exponent" | "polar" | "units" | "complex" | "compare" | "show_inputs" => {
+            let .Some(s) = word_setting(name, word) else { fail choice_error(name, word_options(name), value) }
+            s
+        }
+        "precision" => .Precision(number_setting(name, PRECISION_RANGE, value)?)
+        "base" => match word {
+            "dec" => .Base(10)
+            "hex" => .Base(16)
+            "oct" => .Base(8)
+            "bin" => .Base(2)
+            _ => {
+                if word.len() > 0 && word.byte(0) >= '0' && word.byte(0) <= '9' {
+                    .Base(number_setting(name, BASE_RANGE, value)?)
+                } else {
+                    fail choice_error(name, ["dec", "hex", "oct", "bin", "2–36"], value)
+                }
+            }
+        }
+        "compare_digits" => .CompareDigits(number_setting(name, COMPARE_DIGITS_RANGE, value)?)
+        "exact_bits" => .ExactBits(number_setting(name, EXACT_BITS_RANGE, value)?)
+        "max_depth" => .MaxDepth(number_setting(name, MAX_DEPTH_RANGE, value)?)
+        _ => .Seed(number_setting(name, SEED_RANGE, value)?)
+    }
+    no_more(args, 2)?
+    .Set(setting)
+}

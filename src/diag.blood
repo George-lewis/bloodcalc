@@ -113,12 +113,12 @@ pub struct Diagnostic {
     pub trace: Vec<Frame>
 }
 
-pub fn diag(kind: Kind, move message: str, at: Span) -> Diagnostic {
-    Diagnostic { kind, message, span: at, hints: [], trace: [] }
+pub fn diag(kind: Kind, message: str, at: Span) -> Diagnostic {
+    Diagnostic { kind, message: message.clone(), span: at, hints: [], trace: [] }
 }
 
-pub fn Diagnostic.hint(move d: Diagnostic, move hint: str) -> Diagnostic {
+pub fn Diagnostic.hint(move d: Diagnostic, hint: str) -> Diagnostic {
     let out = d
-    out.hints.push(hint)
+    out.hints.push(hint.clone())
     out
 }

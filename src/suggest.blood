@@ -1,0 +1,45 @@
+// "Did you mean" suggestions (spec §6.1): the closest name within edit distance 2.
+namespace bloodcalc
+
+/// Edit distance over chars, counting a swap of two neighbouring chars as one edit (optimal
+/// string alignment), so that `sni` is one edit from `sin`.
+pub fn edit_distance(a0: str, b0: str) -> u64 {
+    let a = chars_of(a0)
+    let b = chars_of(b0)
+    let width = b.len() + 1
+    let d: Vec<u64> = Vec.filled((a.len() + 1) * width, 0)
+    for i in 0..(a.len() + 1) { d[i * width] = i }
+    for j in 0..width { d[j] = j }
+    for i in 1..(a.len() + 1) {
+        for j in 1..(b.len() + 1) {
+            let cost: u64 = if a[i - 1] != b[j - 1] { 1 } else { 0 }
+            let best = std.num.min(std.num.min(d[(i - 1) * width + j] + 1, d[i * width + j - 1] + 1), d[(i - 1) * width + j - 1] + cost)
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = std.num.min(best, d[(i - 2) * width + j - 2] + 1)
+            }
+            d[i * width + j] = best
+        }
+    }
+    d[a.len() * width + b.len()]
+}
+
+/// The limit for `word`: 2, but less than its length (so that `x` does not suggest `e`).
+pub fn suggest_limit(word: str) -> u64 {
+    let n = char_len(word)
+    if n == 0 { 0 } else { std.num.min(2, n - 1) }
+}
+
+/// The closest of `candidates` to `word`, within the limit. Ties go to the earlier one.
+pub fn closest(word: str, candidates: Vec<str>) -> Option<str> {
+    let limit = suggest_limit(word)
+    let best_d: u64 = 99
+    let best = ""
+    for c in candidates {
+        let d = edit_distance(word, c)
+        if d > 0 && d <= limit && d < best_d {
+            best_d = d
+            best = c.clone()
+        }
+    }
+    if best_d == 99 { .None } else { .Some(best) }
+}

@@ -1,0 +1,461 @@
+// Canonical rendering: the echo (spec §2.7, §7.5.4).
+namespace bloodcalc
+
+/// What a piece of rendered text is (spec §2.7). Front ends use it to choose a colour.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Number
+    Operator
+    Function
+    Constant
+    Variable
+    UnitRole
+    Keyword
+    Paren
+    /// Commas, semicolons and spaces.
+    Punctuation
+}
+
+/// A piece of rendered text with its role.
+@derive(Eq, Show)
+pub struct Segment {
+    pub role: Role
+    pub text: str
+}
+
+/// Rendered text, in pieces.
+@derive(Eq, Show)
+pub struct Rendered {
+    pub segments: Vec<Segment>
+}
+
+pub fn Rendered.empty() -> Rendered { Rendered { segments: [] } }
+
+/// The plain text.
+pub fn Rendered.text(r: Rendered) -> str {
+    let out = ""
+    for s in r.segments { out.push(s.text) }
+    out
+}
+
+pub fn Rendered.push(mut r: Rendered, role: Role, move text: str) { r.segments.push(Segment { role, text }) }
+
+pub fn Rendered.append(mut r: Rendered, move other: Rendered) {
+    for s in move other.segments { r.segments.push(s) }
+}
+
+pub fn Rendered.is_empty(r: Rendered) -> bool { r.segments.is_empty() }
+
+/// The echo of a statement, or `.None` for statements that have none (empty lines, commands,
+/// list commands).
+pub fn render_statement(stmt: Stmt) -> Option<Rendered> {
+    let out = Rendered.empty()
+    match stmt {
+        .Empty | .CommandStmt(_) | .ListVars | .ListFuncs => return .None
+        .Assign { name, body, .. } => {
+            out.push(.Variable, "$$$name")
+            render_op(mut out, " = ")
+            render_body(mut out, body)
+        }
+        .Define { name, params, body, .. } => {
+            render_signature(mut out, name, params)
+            render_op(mut out, " = ")
+            render_body(mut out, body)
+        }
+        .ExprStmt(body) => render_body(mut out, body)
+        // The settings are shown below the result, not in the echo (spec §2.5.3).
+        .With { stmt, .. } => return render_statement(stmt.view())
+    }
+    .Some(out)
+}
+
+/// The settings of a `with` clause as `:set` lists them: `precision 3, display fraction`.
+pub fn render_settings(settings: Vec<Setting>) -> Rendered {
+    let out = Rendered.empty()
+    for i in 0..settings.len() {
+        if i > 0 { out.push(.Punctuation, ", ") }
+        let s = settings[i]
+        out.push(.Keyword, s.name())
+        out.push(.Punctuation, " ")
+        let value = s.value()
+        let role: Role = if value.len() > 0 && value.byte(0) >= '0' && value.byte(0) <= '9' { .Number } else { .Keyword }
+        out.push(role, value)
+    }
+    out
+}
+
+/// The plain-text rendering of an expression.
+pub fn expr_text(e: Expr) -> str {
+    let out = Rendered.empty()
+    render_expr(mut out, e)
+    out.text()
+}
+
+/// An operator with its spaces: `" + "`.
+priv fn render_op(mut out: Rendered, text: str) {
+    if text.starts_with(" ") { out.push(.Punctuation, " ") }
+    out.push(.Operator, text.trim())
+    if text.ends_with(" ") { out.push(.Punctuation, " ") }
+}
+
+pub fn render_signature(mut out: Rendered, name: str, params: Vec<Param>) {
+    out.push(.Function, "#$name")
+    out.push(.Paren, "(")
+    for i in 0..params.len() {
+        if i > 0 { out.push(.Punctuation, ", ") }
+        out.push(.Variable, "$$${params[i].name}")
+    }
+    out.push(.Paren, ")")
+}
+
+priv fn render_binding(mut out: Rendered, b: Binding) {
+    out.push(.Variable, "$$${b.name}")
+    render_op(mut out, " = ")
+    render_expr(mut out, b.value)
+}
+
+pub fn render_body(mut out: Rendered, body: Body) {
+    match body.style {
+        .Plain => render_expr(mut out, body.result)
+        .Where => {
+            render_expr(mut out, body.result)
+            out.push(.Punctuation, " ")
+            out.push(.Keyword, "where")
+            out.push(.Punctuation, " ")
+            for i in 0..body.bindings.len() {
+                if i > 0 { out.push(.Punctuation, ", ") }
+                render_binding(mut out, body.bindings[i])
+            }
+        }
+        .Block => {
+            out.push(.Paren, "{")
+            out.push(.Punctuation, " ")
+            for b in body.bindings {
+                render_binding(mut out, b)
+                out.push(.Punctuation, "; ")
+            }
+            render_expr(mut out, body.result)
+            out.push(.Punctuation, " ")
+            out.push(.Paren, "}")
+        }
+    }
+}
+
+pub fn render_expr(mut out: Rendered, e: Expr) {
+    match e.kind {
+        .Number(lit) => out.push(.Number, literal_text(lit))
+        .Quantity(q) => {
+            out.push(.Number, literal_text(q.number))
+            render_units(mut out, q.units, !literal_is_one(q.number))
+        }
+        .UnitOperand(u) => out.push(.UnitRole, unit_text(u, false))
+        .Constant(c) => out.push(.Constant, c.symbol())
+        .Variable(name) => out.push(.Variable, "$$$name")
+        .StatementResult(n) => out.push(.Variable, "@$n")
+        .Previous { back, bare } => out.push(.Variable, previous_name(back, bare))
+        .Group(inner) => {
+            out.push(.Paren, "(")
+            render_expr(mut out, inner.view())
+            out.push(.Paren, ")")
+        }
+        .CallExpr(call) => render_call(mut out, call)
+        .Prefix { op, operand } => {
+            out.push(.Operator, if op == .Plus { "+" } else { "-" })
+            render_expr(mut out, operand.view())
+        }
+        .Factorial { operand, count } => {
+            render_expr(mut out, operand.view())
+            out.push(.Operator, std.text.repeat("!", count))
+        }
+        .PowerExpr { base, exponent, .. } => {
+            let b = base.view()
+            let x = exponent.view()
+            render_expr(mut out, b)
+            let sup = superscript_of(x)
+            if sup.is_some() && shown_as_superscript(b, x) {
+                let role: Role = if b.kind is .UnitOperand(_) { .UnitRole } else { .Operator }
+                out.push(role, sup ?? "")
+            } else {
+                out.push(.Operator, "^")
+                render_expr(mut out, x)
+            }
+        }
+        .ChainExpr { first, rest } => render_chain(mut out, first.view(), rest)
+        .CompareExpr { op, lhs, rhs, .. } => {
+            render_expr(mut out, lhs.view())
+            render_op(mut out, match op {
+                .Less => " < "
+                .LessEq => " ≤ "
+                .Greater => " > "
+                .GreaterEq => " ≥ "
+                .Equal => " == "
+                .NotEqual => " ≠ "
+            })
+            render_expr(mut out, rhs.view())
+        }
+        .ConvertExpr { value, target, .. } => {
+            render_expr(mut out, value.view())
+            out.push(.Punctuation, " ")
+            out.push(.Keyword, "to")
+            out.push(.Punctuation, " ")
+            render_target(mut out, target)
+        }
+    }
+}
+
+priv fn render_chain(mut out: Rendered, first: Expr, rest: Vec<Link>) {
+    render_expr(mut out, first)
+    // Whether the previous operand is a factor of a product, and not a divisor (`1 ÷ 2π` would
+    // read as 1 ÷ (2π)).
+    let factor = true
+    for i in 0..rest.len() {
+        let link = rest[i]
+        let previous: view Expr = if i == 0 { first } else { rest[i - 1].operand }
+        let mul = link.op == .Mul
+        if mul && link.style == .Implicit && starts_with_unit(link.operand) && !ends_with_literal(previous) {
+            out.push(.Punctuation, " ")
+        } else if mul && factor && is_coefficient(previous) {
+            // A coefficient next to a constant or a root, as in maths: `2π`, `3√(2)`, `2 e`
+            // (spec §2.7 rule 2).
+            match coefficient_target(link.operand) {
+                .Some(spaced) => if spaced { out.push(.Punctuation, " ") }
+                .None => render_op(mut out, " × ")
+            }
+        } else {
+            render_op(mut out, match link.op {
+                .Add => " + "
+                .Sub => " - "
+                .Mul => " × "
+                .Div => " ÷ "
+                .Mod => " % "
+            })
+        }
+        render_expr(mut out, link.operand)
+        factor = mul
+    }
+}
+
+priv fn render_call(mut out: Rendered, call: Call) {
+    match call.callee {
+        .Builtin(f) => out.push(.Function, if f == .Sqrt { "√" } else { f.name() })
+        .User(name) => out.push(.Function, "#$name")
+    }
+    // Paren-less and bare calls are shown with parentheses (spec §2.7 rule 3).
+    out.push(.Paren, "(")
+    for i in 0..call.args.len() {
+        if i > 0 { out.push(.Punctuation, ", ") }
+        render_expr(mut out, call.args[i])
+    }
+    out.push(.Paren, ")")
+}
+
+/// A unit sequence after a number (or alone, in a target).
+priv fn render_units(mut out: Rendered, units: Vec<UnitFactor>, plural: bool) {
+    let degree_only = !units.is_empty() && units[0].unit.written == "°"
+    if !degree_only { out.push(.Punctuation, " ") }
+    render_unit_seq(mut out, units, plural)
+}
+
+priv fn render_unit_seq(mut out: Rendered, units: Vec<UnitFactor>, plural: bool) {
+    let text = ""
+    for i in 0..units.len() {
+        let f = units[i]
+        if i > 0 { text.push(if f.divide { "/" } else { "·" }) }
+        text.push(unit_text(f.unit, plural && i == 0))
+        if f.power is .Some(power) { text.push(superscript(power.negative, power.digits)) }
+    }
+    out.push(.UnitRole, text)
+}
+
+priv fn render_target(mut out: Rendered, target: Target) {
+    let word = match target {
+        .Written => "written"
+        .Best => "best"
+        .Base => "base"
+        .Hex => "hex"
+        .Oct => "oct"
+        .Bin => "bin"
+        .Dec => "dec"
+        .Radix(n) => {
+            out.push(.Keyword, "radix")
+            out.push(.Punctuation, " ")
+            out.push(.Number, "$n")
+            return
+        }
+        .Units { number, units } => {
+            if number is .Some(n) {
+                out.push(.Number, literal_text(n))
+                render_units(mut out, units, !literal_is_one(n))
+            } else {
+                render_unit_seq(mut out, units, false)
+            }
+            return
+        }
+    }
+    out.push(.Keyword, word)
+}
+
+/// How a unit word is shown (spec §7.5.4): symbols as written, except that a temperature scale
+/// is always `°C` or `°F`; long names as the symbol, or spelled out for uncommon prefixed
+/// units (§7.5.3).
+pub fn unit_text(u: UnitUse, plural: bool) -> str {
+    let r = u.word.unit
+    if r.is_temperature() { return r.symbol() }
+    if !u.word.long { return u.written.clone() }
+    if r.shown_as_symbol() { return r.symbol() }
+    r.long_name(plural) ?? r.symbol()
+}
+
+/// Superscript digits for `digits`, with `⁻` if negative. Leading zeros are dropped.
+pub fn superscript(negative: bool, digits: str) -> str {
+    let trimmed = trim_start_byte(digits, '0')
+    let ds = if trimmed.is_empty() { "0" } else { trimmed }
+    let out = ""
+    if negative { out.push("⁻") }
+    for i in 0..ds.len() {
+        let d = ds.byte(i)
+        out.push(match d {
+            '0' => "⁰"
+            '1' => "¹"
+            '2' => "²"
+            '3' => "³"
+            '4' => "⁴"
+            '5' => "⁵"
+            '6' => "⁶"
+            '7' => "⁷"
+            '8' => "⁸"
+            _ => "⁹"
+        })
+    }
+    out
+}
+
+/// The superscript form of an integer exponent (`2`, `-2`), if it is one.
+priv fn superscript_of(exponent: Expr) -> Option<str> {
+    let negative = false
+    let number: view Expr = exponent
+    if exponent.kind is .Prefix { op, operand } {
+        if op == .Minus {
+            negative = true
+            number = operand.view()
+        }
+    }
+    // Any decimal literal whose value is a whole number in fixed notation: `2`, `2.0`, `1e3`.
+    if number.kind is .Number(lit) {
+        if lit is .Decimal { .. } {
+            let text = literal_text(lit)
+            if all_digits(text) { return .Some(superscript(negative, text)) }
+        }
+    }
+    .None
+}
+
+/// True if `e` is a decimal number, possibly signed, that can be shown as a coefficient.
+priv fn is_coefficient(e: Expr) -> bool {
+    match e.kind {
+        .Number(.Decimal { .. }) => true
+        .Prefix { operand, .. } => operand.view().kind is .Number(.Decimal { .. })
+        _ => false
+    }
+}
+
+/// If the rendering of `e` starts with a constant or `√`, so that a coefficient can be shown
+/// next to it: `.Some(true)` when a space is needed (before `e`, which would otherwise read as
+/// an exponent), `.Some(false)` when not.
+priv fn coefficient_target(e: Expr) -> Option<bool> {
+    match e.kind {
+        .Constant(c) => .Some(c == .E)
+        .CallExpr(call) => if call.callee is .Builtin(.Sqrt) { .Some(false) } else { .None }
+        .PowerExpr { base, .. } => coefficient_target(base.view())
+        .Factorial { operand, .. } => coefficient_target(operand.view())
+        _ => .None
+    }
+}
+
+/// True if the rendering of `e` starts with a unit word.
+priv fn starts_with_unit(e: Expr) -> bool {
+    match e.kind {
+        .UnitOperand(_) => true
+        .PowerExpr { base, .. } => starts_with_unit(base.view())
+        .Factorial { operand, .. } => starts_with_unit(operand.view())
+        _ => false
+    }
+}
+
+/// True if the rendering of `e` ends with a number literal or a quantity literal, so that a
+/// unit word after it would read back as part of a quantity literal (spec §7.5.4).
+priv fn ends_with_literal(e: Expr) -> bool {
+    match e.kind {
+        .Number(_) | .Quantity(_) => true
+        .Prefix { operand, .. } => ends_with_literal(operand.view())
+        .PowerExpr { base, exponent, .. } => !shown_as_superscript(base.view(), exponent.view()) && ends_with_literal(exponent.view())
+        .ChainExpr { first, rest } => {
+            if rest.is_empty() { ends_with_literal(first.view()) } else { ends_with_literal(rest[rest.len() - 1].operand) }
+        }
+        .CompareExpr { rhs, .. } => ends_with_literal(rhs.view())
+        _ => false
+    }
+}
+
+/// A power whose exponent is an integer literal is shown with superscripts, however it was
+/// written: `$r^2` as `$r²` (spec §2.7, §7.5.4). Not after a base that ends with a
+/// superscript: `²²` would read back as one power of 22.
+priv fn shown_as_superscript(base: Expr, exponent: Expr) -> bool {
+    superscript_of(exponent).is_some() && !ends_with_superscript(base)
+}
+
+priv fn ends_with_superscript(e: Expr) -> bool {
+    match e.kind {
+        .Quantity(q) => !q.units.is_empty() && q.units[q.units.len() - 1].power.is_some()
+        .PowerExpr { base, exponent, .. } => shown_as_superscript(base.view(), exponent.view())
+        _ => false
+    }
+}
+
+/// True if the literal's value is exactly 1 (for singular unit names, spec §7.5.3).
+pub fn literal_is_one(lit: NumberLit) -> bool {
+    match lit {
+        .Decimal { .. } => literal_text(lit) == "1"
+        .Based { int, frac, .. } => trim_start_byte(int, '0') == "1" && trim_end_byte(frac, '0').is_empty()
+    }
+}
+
+/// The literal format of spec §3.2.2: the exact value, normalised, with the fixed/scientific
+/// thresholds of §3.2.1. Based literals are shown as written (§2.2.2).
+pub fn literal_text(lit: NumberLit) -> str {
+    let .Decimal { int, frac, exponent } = lit else {
+        if lit is .Based { written, .. } { return written.clone() }
+        return ""
+    }
+    let all = "$int$frac"
+    let digits = trim_start_byte(all, '0')
+    let significant = trim_end_byte(digits, '0')
+    if significant.is_empty() { return "0" }
+    let trailing_zeros = digits.len() - significant.len()
+    // value = significant × 10^exp10
+    let exp10 = if exponent.is_empty() { std.bigint.BigInt.zero() } else { std.bigint.BigInt.parse(exponent) ?? std.bigint.BigInt.zero() }
+    exp10 = exp10.sub(std.bigint.BigInt.from_u64(frac.len())).add(std.bigint.BigInt.from_u64(trailing_zeros))
+    let n = significant.len()
+    // The scientific exponent: value = d.ddd × 10^sci.
+    let sci = exp10.add(std.bigint.BigInt.from_u64(n)).sub(std.bigint.BigInt.one())
+    let fixed = sci >= std.bigint.BigInt.from_i64(-6) && sci <= std.bigint.BigInt.from_i64(14)
+    if !fixed {
+        let first = significant[..1]
+        let rest = significant[1..]
+        if rest.is_empty() { return "${first}e${sci.to_str()}" }
+        return "$first.${rest}e${sci.to_str()}"
+    }
+    // Here -6 ≤ sci ≤ 14, so exp10 is small.
+    let e10 = exp10.to_i64_checked() ?? 0
+    if e10 >= 0 { return "$significant${std.text.repeat("0", e10.to_u64())}" }
+    let point = n.to_i64() + e10
+    if point > 0 {
+        let a = significant[..point.to_u64()]
+        let b = significant[point.to_u64()..]
+        return "$a.$b"
+    }
+    "0.${std.text.repeat("0", (0 - point).to_u64())}$significant"
+}
+
+/// How `_` or `_N` is written (spec §3.5).
+pub fn previous_name(back: u64, bare: bool) -> str { if bare { "_" } else { "_$back" } }

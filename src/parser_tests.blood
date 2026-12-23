@@ -1,0 +1,272 @@
+namespace bloodcalc
+
+priv fn echo(source: str) -> str {
+    let r = try parse(source)
+    match r {
+        .Ok(stmt) => if render_statement(stmt) is .Some(x) { x.text() } else { "(none)" }
+        .Err(d) => "ERROR ${d.kind.id()}: ${d.message}"
+    }
+}
+
+/// `kind|message|start-end|hints` for a statement that must fail to parse.
+priv fn err(source: str) -> str {
+    let r = try parse(source)
+    match r {
+        .Ok(_) => "parsed"
+        .Err(d) => "${d.kind.id()}|${d.message}|${d.span.start}-${d.span.end}|${std.text.join(d.hints, ";")}"
+    }
+}
+
+priv fn err_kind(source: str) -> str {
+    let r = try parse(source)
+    match r {
+        .Ok(_) => "parsed"
+        .Err(d) => d.kind.id()
+    }
+}
+
+priv fn err_msg(source: str) -> str {
+    let r = try parse(source)
+    match r {
+        .Ok(_) => "parsed"
+        .Err(d) => d.message.clone()
+    }
+}
+
+priv fn err_hints(source: str) -> str {
+    let r = try parse(source)
+    match r {
+        .Ok(_) => "parsed"
+        .Err(d) => std.text.join(d.hints, ";")
+    }
+}
+
+test "echo examples" {
+    assert echo(r"2 pi") == r"2π"
+    assert echo(r"2 * pi * 3") == r"2π × 3"
+    assert echo(r"-2 pi^2") == r"-2π²"
+    assert echo(r"3 sqrt 2") == r"3√(2)"
+    assert echo(r"2.5 tau") == r"2.5τ"
+    assert echo(r"2 e") == r"2 e"
+    assert echo(r"1/2 pi") == r"1 ÷ 2 × π"
+    assert echo(r"1/3 * 2 pi") == r"1 ÷ 3 × 2π"
+    assert echo(r"2 3 pi") == r"2 × 3π"
+    assert echo(r"2 * -pi") == r"2 × -π"
+    assert echo(r"0xff pi") == r"0xff × π"
+    assert echo(r"2 pi m") == r"2π m"
+    assert echo(r"1 2 3") == r"1 × 2 × 3"
+    assert echo(r"2(3 + 4)") == r"2 × (3 + 4)"
+    assert echo(r"(1 + 1)(2 + 2)") == r"(1 + 1) × (2 + 2)"
+    assert echo(r"2 sin(0) + 1") == r"2 × sin(0) + 1"
+    assert echo(r"3! 2") == r"3! × 2"
+    assert echo(r"1/2 4") == r"1 ÷ 2 × 4"
+    assert echo(r"2 -3") == r"2 - 3"
+    assert echo(r"sin pi") == r"sin(π)"
+    assert echo(r"sqrt 2^4 + 1") == r"√(2⁴) + 1"
+    assert echo(r"√ -4") == r"√(-4)"
+    assert echo(r"#two = 2") == r"#two() = 2"
+    assert echo(r"#two + 1") == r"#two() + 1"
+    assert echo(r"5 #two") == r"5 × #two()"
+    assert echo(r"((1))") == r"((1))"
+    assert echo(r"10.") == r"10"
+    assert echo(r"1_000") == r"1000"
+    assert echo(r"1e3") == r"1000"
+    assert echo(r"0xF_F") == r"0xFF"
+    assert echo(r"16'f_f") == r"16'ff"
+    assert echo(r"2**3") == r"2³"
+    assert echo(r"5!=120") == r"5 ≠ 120"
+    assert echo(r"1<=2") == r"1 ≤ 2"
+    assert echo(r"2 times 3 plus 1") == r"2 × 3 + 1"
+    assert echo(r"10 MOD 3") == r"10 % 3"
+    assert echo(r"MAX(1,2)") == r"max(1, 2)"
+    assert echo(r"2 ⋅ 3") == r"2 × 3"
+    assert echo(r"ROOT 4") == r"√(4)"
+    assert echo(r"$tax = 0.13 // HST") == r"$tax = 0.13"
+    assert echo(r"e^1") == r"e¹"
+    assert echo(r"3²") == r"3²"
+    assert echo(r"3 m^2²") == r"3 m²^2"
+    assert echo(r"3 m²^2") == r"3 m²^2"
+    assert echo(r"2^-1") == r"2⁻¹"
+    assert echo(r"--1") == r"--1"
+    assert echo(r"$x m") == r"$x m"
+    assert echo(r"(5 + 3) km") == r"(5 + 3) km"
+    assert echo(r"$d / h") == r"$d ÷ h"
+    assert echo(r"9.81 m/s^2") == r"9.81 m/s²"
+    assert echo(r"9.81 m/s²") == r"9.81 m/s²"
+    assert echo(r"5 kg m") == r"5 kg·m"
+    assert echo(r"m^2") == r"m²"
+    assert echo(r"m^-1") == r"m⁻¹"
+    assert echo(r"km^1e3") == r"km¹⁰⁰⁰"
+    assert echo(r"km^2.0") == r"km²"
+    assert echo(r"km^1e20") == r"km^1e20"
+    assert echo(r"km^0.5") == r"km^0.5"
+    assert echo(r"30°**3 m") == r"30°³·m"
+    assert echo(r"5 m pow 2") == r"5 m²"
+    assert echo(r"5 m^+2") == r"5 m^+2"
+    assert echo(r"$x m^2") == r"$x m²"
+    assert echo(r"km m") == r"km m"
+    assert echo(r"5 kilometers") == r"5 km"
+    assert echo(r"5 hours") == r"5 h"
+    assert echo(r"5 kiloseconds") == r"5 kiloseconds"
+    assert echo(r"5 ks") == r"5 ks"
+    assert echo(r"1 kilosecond") == r"1 kilosecond"
+    assert echo(r"1 kiloseconds") == r"1 kilosecond"
+    assert echo(r"kiloseconds") == r"kilosecond"
+    assert echo(r"30 °") == r"30°"
+    assert echo(r"30 deg") == r"30 deg"
+    assert echo(r"5 us") == r"5 us"
+    assert echo(r"2 ohms") == r"2 Ω"
+    assert echo(r"2 ohm") == r"2 ohm"
+    assert echo(r"0x10 KiB") == r"0x10 KiB"
+    assert echo(r"3 min") == r"3 min"
+    assert echo(r"60 mph -> km/h") == r"60 mph to km/h"
+    assert echo(r"1 TO HEX") == r"1 to hex"
+    assert echo(r"255 to radix 7") == r"255 to radix 7"
+    assert echo(r"3 h to 30 min") == r"3 h to 30 min"
+    assert echo(r"1 m to best") == r"1 m to best"
+    assert echo(r"20 °C to °F") == r"20 °C to °F"
+    assert echo(r"1 Celsius to K") == r"1 °C to K"
+    assert echo(r"#hyp $a $b = sqrt($s) / $s where $s = $a^2 + $b^2") == r"#hyp($a, $b) = √($s) ÷ $s where $s = $a² + $b²"
+    assert echo(r"$area = π $r^2 where $r = 2.5") == r"$area = π × $r² where $r = 2.5"
+}
+
+test "statement kinds spec 2.5" {
+    assert echo(r"$") == "(none)"
+    assert echo("") == "(none)"
+    assert echo("  // just a comment") == "(none)"
+    assert echo(r"$a = 1") == r"$a = 1"
+    assert err_msg(r"#f($a $b) = 1") == r"unexpected `$b`"
+    assert err_kind("#f(2) = 1") == "invalid-parameter"
+    assert err_kind(r"#f($a, $a) = 1") == "duplicate-parameter"
+    assert echo("sin -1") == "sin(-1)"
+    assert echo("#two - 1") == "#two() - 1"
+}
+
+test "blocks spec 2.5.2" {
+    assert echo("{ 5 }") == "{ 5 }"
+    assert echo(r"{ $a = 1; $a }") == r"{ $a = 1; $a }"
+    assert echo(r"{ ;$a = 1;; $a; }") == r"{ $a = 1; $a }"
+    assert echo("$$x = {\n $$a = 2\n $$a\n}\n") == r"$x = { $a = 2; $a }"
+}
+
+test "error examples from spec 6" {
+    assert err("1 + 2 +") == "expected-expression|expected an expression|7-7|"
+    assert err("(1 + 2") == "unclosed-paren|this `(` is never closed|0-1|"
+    assert err("1 + 2)") == "unmatched-paren|unmatched `)`|5-6|"
+    assert err("2 × pie") == "unknown-name|unknown name `pie`|4-7|did you mean `pi`?"
+    assert err("1.2.3 + 1") == "malformed-number|malformed number `1.2.3`|0-5|"
+    assert err("sin(1, 2)") == "arity|sin takes 1 argument, got 2|0-9|"
+    assert err("1 < 2 < 3") == "unexpected-token|unexpected `<`|6-7|comparisons cannot be chained"
+    assert err("#f x = x") == r"invalid-parameter|parameters must be variables|3-4|write `$x`"
+}
+
+test "local binding errors spec 3.6.5" {
+    assert err(r"$a where $a = $b, $b = 1") == r"used-before-bound|local `$b` is used before it is bound|14-16|move the binding of $b earlier"
+    assert err(r"#f $x = $x where $x = 1") == r"duplicate-binding|`$x` is already a parameter|17-19|"
+    assert err_msg(r"1 where $s = 1, $s = 2") == r"`$s` is bound twice"
+    assert err_kind(r"{ $a = $a + 1; $a }") == "used-before-bound"
+    assert err_kind(r"1 where $ans = 1") == "reserved-name"
+    assert echo(r"$a + $b where $a = 1, $b = $a") == r"$a + $b where $a = 1, $b = $a"
+}
+
+test "statement errors spec 2.5" {
+    for source in [r"$x + 1 = 2", "= 5", r"$a = $b = 1"] {
+        assert err_msg(source) == "unexpected `=`"
+    }
+    assert err(r"$a = $b = 1") == "unexpected-token|unexpected `=`|8-9|"
+    assert err(r"#f $a =") == "expected-expression|expected an expression|7-7|"
+    assert err(r"#f $a $a = 1") == r"duplicate-parameter|parameter `$a` is listed twice|6-8|"
+    assert err(r"$ans = 1") == r"reserved-name|`$ans` cannot be assigned|0-4|"
+    assert err_hints("#f 2 = 1") == ""
+    assert err_kind(r"$ x") == "unexpected-token"
+}
+
+test "block errors spec 2.5.2" {
+    assert err("{}") == "block-needs-result|a block must end with an expression|0-2|"
+    assert err_kind(r"{ $a = 1 }") == "block-needs-result"
+    assert err_kind("{ 1; 2 }") == "unexpected-token"
+    assert err("#f = {\n  1") == "unclosed-block|this `{` is never closed|5-6|"
+    assert err_kind("2 × { 1 }") == "unexpected-token"
+    assert err_msg(r"{ 1 } where $a = 1") == "unexpected `where`"
+    assert err_msg(r"1 where $a = 1 where $b = 2") == "unexpected `where`"
+    assert err_msg(r"{ $a = 1 where $b = 2; $a }") == "unexpected `where`"
+    assert err_msg("}") == "unexpected `}`"
+    assert err_msg("1; 2") == "unexpected `;`"
+    assert err_msg("1\n2") == "unexpected line break"
+}
+
+test "arity errors are found when parsing" {
+    assert err("sin") == "arity|sin takes 1 argument, got 0|0-3|write `sin(a)`"
+    assert err_hints("atan2 1") == "write `atan2(a, b)`"
+    assert err_msg("max()") == "max takes at least 1 argument, got 0"
+    assert err_msg("band(1)") == "band takes at least 2 arguments, got 1"
+    assert err_msg("√(1, 2)") == "sqrt takes 1 argument, got 2"
+    assert echo("#f 1 2") == "#f(1) × 2"
+}
+
+test "unknown names" {
+    assert err_hints("0XFF") == "write `0xFF`"
+    assert err("0XFF") == "unknown-name|unknown name `XFF`|1-4|write `0xFF`"
+    assert err_hints("3 kms") == "did you mean `km`?"
+    assert err_hints("3 metr") == "did you mean `meter`?"
+    assert err_hints("sni 1") == "did you mean `sin`?"
+    assert err_hints("x") == ""
+    assert err_msg("hex") == "unknown name `hex`"
+    assert err_msg("1 to foo") == "unknown name `foo`"
+}
+
+test "conversion errors spec 7.7" {
+    assert err("2->3") == "invalid-conversion|`to` needs a unit, `best`, `base`, `written` or a base such as `hex`|0-4|"
+    assert err_kind("1 to") == "invalid-conversion"
+    assert err_hints("1 m to km to m") == "conversions cannot be chained; use parentheses"
+    assert err_msg("255 to radix 37") == "radix must be an integer from 2 to 36, got `37`"
+    assert err_kind("255 to radix 2.5") == "invalid-argument"
+    assert err_msg("255 to radix") == "radix must be an integer from 2 to 36, got nothing"
+}
+
+test "temperature rules spec 7.9" {
+    for ok in ["20 °C to °F", "-40 °F to °C", "300 K to °C", "(20 °C to K) × 2", "20 degC to degF", "1 celsius to K", "5 celsius", "-40 °F", r"$t = 20 °C", "#body = 37 °C", r"$a where $a = 20 °F"] {
+        assert echo(ok) != "parsed" && !echo(ok).starts_with("ERROR")
+    }
+    assert err("20 °C + 1 K") == "temperature-context|°C is a temperature scale, not a unit, so it cannot be used in a calculation|0-5|convert it to kelvin first: (20 °C to K)"
+    assert err(r"$t °C").contains("|3-5|")
+    assert err_kind("20 °C × 2") == "temperature-context"
+    assert err_kind("20 °C/h to K") == "temperature-context"
+    assert err_kind("1 K to °C/h") == "temperature-context"
+    assert err_kind("(20 °C) to K") == "temperature-context"
+    assert err("5 °C to K + 0") == "unexpected-token|unexpected `+`|10-11|`to` applies to everything before it; write (5 °C to K) to calculate with the result"
+    assert err("1 + -40 °F") == "temperature-context|°F is a temperature scale, not a unit, so it cannot be used in a calculation|4-10|convert it to kelvin first: (-40 °F to K)"
+}
+
+test "lexical errors come first in source order" {
+    assert err_kind("(1 + @") == "unexpected-character"
+    assert err_kind("1 @ 2") == "unexpected-character"
+    assert err_kind("sin(1, 2) @") == "arity"
+    assert err_kind("#f x@ = 1") == "invalid-parameter"
+    assert err_kind("1 + 0b102") == "malformed-number"
+}
+
+test "nesting limit spec 2.6" {
+    let ok = "${std.text.repeat("(", 256)}1${std.text.repeat(")", 256)}"
+    assert echo(ok) == ok
+    let deep = "${std.text.repeat("(", 257)}1${std.text.repeat(")", 257)}"
+    assert err(deep) == "too-deep|expression is nested too deeply (limit 256)|256-257|"
+    assert err_kind("${std.text.repeat("-", 10000)}1") == "too-deep"
+    assert err_kind("${std.text.repeat("2^", 10000)}1") == "too-deep"
+    assert err_kind("${std.text.repeat("sin ", 10000)}1") == "too-deep"
+    assert err_kind("${std.text.repeat("max(", 10000)}1${std.text.repeat(")", 10000)}") == "too-deep"
+    assert err_kind("${std.text.repeat("√", 10000)}1") == "too-deep"
+}
+
+test "long flat chains do not nest" {
+    let sum = "1${std.text.repeat("+1", 30000)}"
+    assert echo(sum).len() == 1 + 30000 * 4
+    let facts = "3${std.text.repeat("!", 60000)}"
+    assert echo(facts).len() == 60001
+}
+
+test "several statements hint" {
+    assert err(r"$x = 2; $x + 1") == r"unexpected-token|unexpected `;`|6-7|only one statement runs at a time; write { $x = 2; $x + 1 } to run these as one block"
+    assert err_hints("$$x = 2 // two\n$$x + 1") == r"only one statement runs at a time; write { $x = 2; $x + 1 } to run these as one block"
+    assert err_hints("1; 2") == "only one statement runs at a time; `;` and line breaks separate items only inside a block `{ … }`"
+}

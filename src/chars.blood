@@ -83,12 +83,12 @@ pub fn all_digits(s: str) -> bool {
 pub fn trim_start_byte(s: str, c: u8) -> str {
     let i: u64 = 0
     while i < s.len() && s.byte(i) == c { i += 1 }
-    s[i..].to_owned()
+    s[i..]
 }
 
 /// `s` without trailing `c` bytes (ASCII).
 pub fn trim_end_byte(s: str, c: u8) -> str {
     let n = s.len()
     while n > 0 && s.byte(n - 1) == c { n -= 1 }
-    s[..n].to_owned()
+    s[..n]
 }
