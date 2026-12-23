@@ -1,0 +1,5 @@
+Package {
+    name: "bloodcalc"
+    version: "0.1.0"
+    entry: "bloodcalc.main"
+}
