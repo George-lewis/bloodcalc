@@ -1,0 +1,194 @@
+// Decisions (spec §3.1.3): comparisons, signs, rounding to integers and integer checks.
+//
+// Rationals and forms are decided exactly: digits are computed until the answer is certain,
+// which always happens because two different exact values differ. When a computed real takes
+// part, the work is bounded: if the two sides still agree to `compare_digits` significant
+// digits, the decision is made by the `compare` setting.
+namespace bloodcalc
+
+/// The result of a comparison, and whether it was decided only approximately (§3.1.3).
+@derive(Copy, Eq)
+pub struct Comparison {
+    pub ordering: Ordering
+    pub marked: bool
+}
+
+priv fn exact_cmp(o: Ordering) -> Comparison { Comparison { ordering: o, marked: false } }
+
+/// Where a value's digits come from: an exact rational, or a computed real.
+priv struct Source {
+    exact: bool
+    q: rational.Rational
+    x: Real
+}
+
+priv fn source_of(n: Number, mut ctx: Ctx) -> Source fails { NumError } {
+    if n.value is .Rat(r) { return Source { exact: true, q: r.clone(), x: real_integer(0) } }
+    Source { exact: false, q: rational.Rational.zero(), x: n.to_real(mut ctx)? }
+}
+
+/// An interval containing the value, at working precision `w`; `.None` if not known yet.
+priv fn Source.enclose(s: Source, w: u64, mut ctx: Ctx) -> Option<(rational.Rational, rational.Rational)> fails { NumError } {
+    if s.exact { return .Some((s.q.clone(), s.q.clone())) }
+    let .Some(iv) = real_enclose(s.x, w, mut ctx.consts)? else { return .None }
+    let scale = pow2q(iv.2)
+    .Some((q_big(iv.0).mul(scale), q_big(iv.1).mul(scale)))
+}
+
+/// A lower bound on |x| for x in [lo, hi].
+priv fn abs_lower(lo: rational.Rational, hi: rational.Rational) -> rational.Rational {
+    if lo.is_pos() { return lo.clone() }
+    if hi.is_neg() { return hi.neg() }
+    rational.Rational.zero()
+}
+
+priv fn qmax(a: rational.Rational, b: rational.Rational) -> rational.Rational { if a >= b { a.clone() } else { b.clone() } }
+
+/// Compares a and b, following the `compare` setting when they cannot be told apart.
+pub fn decide_compare(a: Number, b: Number, mut ctx: Ctx) -> Comparison fails { NumError } {
+    let strict = ctx.strict
+    compare_with(a, b, mut ctx, strict)?
+}
+
+/// Compares a and b, treating sides that agree to `compare_digits` digits as equal (and
+/// marking the result) whatever the `compare` setting: for rounding a value for display.
+pub fn compare_tolerant(a: Number, b: Number, mut ctx: Ctx) -> Comparison fails { NumError } {
+    compare_with(a, b, mut ctx, false)?
+}
+
+priv fn is_real_value(n: Number) -> bool { n.value is .RealV(_) }
+
+priv fn compare_with(a: Number, b: Number, mut ctx: Ctx, strict: bool) -> Comparison fails { NumError } {
+    // Exact shortcuts.
+    if a.value is .Rat(x) {
+        if b.value is .Rat(y) { return exact_cmp(x.cmp(y)) }
+        if x.is_zero() {
+            if b.value is .Form { c, .. } { return exact_cmp(rational.Rational.zero().cmp(c)) }
+        }
+    }
+    if a.value is .Form { c: c1, k: k1 } {
+        // Every constant is positive.
+        if b.value is .Form { c: c2, k: k2 } {
+            if k1 == k2 { return exact_cmp(c1.cmp(c2)) }
+        }
+        if b.value is .Rat(y) {
+            if y.is_zero() { return exact_cmp(c1.cmp(rational.Rational.zero())) }
+        }
+    }
+    let bounded = is_real_value(a) || is_real_value(b)
+    let sa = source_of(a, mut ctx)?
+    let sb = source_of(b, mut ctx)?
+    let ten_n = q_big(ten_pow(ctx.compare_digits.to_u64()))
+    // With a `with` clause that changed `compare_digits`: would the session's value have
+    // stopped this comparison sooner?
+    let session_ten: Option<rational.Rational> = if ctx.watch.compare_digits is .Some(n) { .Some(q_big(ten_pow(n.to_u64()))) } else { .None }
+    let w: u64 = 64
+    loop {
+        let ea = sa.enclose(w, mut ctx)?
+        let eb = sb.enclose(w, mut ctx)?
+        if ea is .Some(ia) {
+            if eb is .Some(ib) {
+                let alo = ia.0
+                let ahi = ia.1
+                let blo = ib.0
+                let bhi = ib.1
+                if ahi < blo { return exact_cmp(.Less) }
+                if alo > bhi { return exact_cmp(.Greater) }
+                if bounded {
+                    // Undecided: |a − b| ≤ the sum of the widths. If that is within
+                    // 10^-N·max(1, |a|, |b|), the two sides agree to N digits.
+                    let scale = qmax(qmax(abs_lower(alo, ahi), abs_lower(blo, bhi)), rational.Rational.one())
+                    let width = ahi.sub(alo).add(bhi.sub(blo))
+                    if session_ten is .Some(ten) {
+                        if width.mul(ten) <= scale { ctx.note_tolerance() }
+                    }
+                    if width.mul(ten_n) <= scale {
+                        ctx.note_tolerance()
+                        if strict { fail undecidable(ctx.compare_digits) }
+                        return Comparison { ordering: .Equal, marked: true }
+                    }
+                }
+            }
+        }
+        w = w * 2
+    }
+}
+
+/// The sign of x as a comparison with 0.
+pub fn decide_sign(x: Number, mut ctx: Ctx) -> Comparison fails { NumError } {
+    decide_compare(x, num_zero(), mut ctx)?
+}
+
+/// ⌊x⌋, and whether it was decided approximately.
+pub fn decide_floor(x: Number, mut ctx: Ctx) -> (std.bigint.BigInt, bool) fails { NumError } {
+    if x.value is .Rat(r) { return (r.floor_bigint(), false) }
+    let n = nearest(x, mut ctx)?
+    let c = decide_compare(x, num_big(n), mut ctx)?
+    if c.ordering == .Less { (n.sub(bigu(1)), c.marked) } else { (n, c.marked) }
+}
+
+/// The integer x is equal to, if it is one; and whether that was decided approximately.
+pub fn decide_integer(x: Number, mut ctx: Ctx) -> Option<(std.bigint.BigInt, bool)> fails { NumError } {
+    match x.value {
+        .Rat(r) => if r.is_int() { .Some((r.trunc_bigint(), false)) } else { .None }
+        // A form is irrational, and a complex number is not real.
+        .Form { .. } | .Complex(_) => .None
+        .RealV(_) => {
+            let n = nearest(x, mut ctx)?
+            let c = decide_compare(x, num_big(n), mut ctx)?
+            if c.ordering == .Equal { .Some((n, c.marked)) } else { .None }
+        }
+    }
+}
+
+/// An integer within about 1/2 of x (x not rational).
+priv fn nearest(x: Number, mut ctx: Ctx) -> std.bigint.BigInt fails { NumError } {
+    let source = source_of(x, mut ctx)?
+    let w: u64 = 64
+    loop {
+        if source.enclose(w, mut ctx)? is .Some(iv) {
+            // Narrow enough that the midpoint is within 1/16 of x.
+            if iv.1.sub(iv.0).mul(q_int(8)) <= rational.Rational.one() {
+                let mid = q_div_exact(iv.0.add(iv.1), q_int(2))
+                return mid.add(q_half()).floor_bigint()
+            }
+        }
+        w = w * 2
+    }
+}
+
+/// An estimate of ⌊log10 |x|⌋ for x ≠ 0, within 1, without building x's full value.
+pub fn log10_estimate(x: Number, mut ctx: Ctx) -> i64 fails { NumError } {
+    let r = x.to_real(mut ctx)?
+    let w: u64 = 64
+    loop {
+        if real_enclose(r, w, mut ctx.consts)? is .Some(iv) {
+            let lo = iv.0
+            let hi = iv.1
+            if lo.is_neg() == hi.is_neg() && !lo.is_zero() && !hi.is_zero() {
+                let m = if lo.abs() > hi.abs() { lo.abs() } else { hi.abs() }
+                let (top, s) = top_f64(m)
+                let exponent = (iv.2 + s).to_f64()
+                let l10 = top.log10() + exponent * 0.30102999566398120
+                return l10.floor().to_i64()
+            }
+        }
+        w = w * 2
+    }
+}
+
+/// A rational within 2^-bits relative error of x ≠ 0, with its interval: for formatting.
+pub fn approximate(x: Number, nbits: u64, mut ctx: Ctx) -> (rational.Rational, rational.Rational) fails { NumError } {
+    let source = source_of(x, mut ctx)?
+    let w = umax(nbits, 64)
+    loop {
+        if source.enclose(w, mut ctx)? is .Some(iv) {
+            let lower = abs_lower(iv.0, iv.1)
+            if !lower.is_zero() && iv.1.sub(iv.0) <= lower.mul(pow2q(0 - nbits.to_i64())) {
+                return (iv.0.clone(), iv.1.clone())
+            }
+            if source.exact { return (iv.0.clone(), iv.1.clone()) }
+        }
+        w = w * 2
+    }
+}

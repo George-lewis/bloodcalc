@@ -1,0 +1,227 @@
+// Fixed-point kernels for the computed reals.
+//
+// A value v is held as an integer V = round(v·2^w) for a working precision w. Every kernel works
+// with guard bits and returns its result at scale w with an error of a few units at most.
+// Callers add their own guard bits on top (see real.blood). All loops are iterative.
+namespace bloodcalc
+
+/// Guard bits used inside the kernels.
+priv const GUARD: u64 = 64
+
+/// The most precise π and ln 2 computed so far, so that slowly growing requests do not
+/// recompute them.
+pub struct Consts {
+    pub pi_w: u64
+    pub pi: std.bigint.BigInt
+    pub ln2_w: u64
+    pub ln2: std.bigint.BigInt
+}
+
+pub fn Consts.empty() -> Consts {
+    Consts { pi_w: 0, pi: std.bigint.BigInt.zero(), ln2_w: 0, ln2: std.bigint.BigInt.zero() }
+}
+
+priv fn one_at(w: u64) -> std.bigint.BigInt { bigu(1).shl(w) }
+
+priv fn wi(w: u64) -> i64 { w.to_i64() }
+
+/// Σ sign^k · (1/n)^(2k+1) / (2k+1), at scale w: atan(1/n) for `alternate`, atanh(1/n)
+/// otherwise. n ≥ 2.
+priv fn inverse_series(n: u64, w: u64, alternate: bool) -> std.bigint.BigInt {
+    let nb = bigu(n)
+    let n2 = nb.mul(nb)
+    let power = bdiv(one_at(w), nb)
+    let sum = std.bigint.BigInt.zero()
+    let k: u64 = 0
+    while !power.is_zero() {
+        let term = bdiv(power, bigu(2 * k + 1))
+        if alternate && k % 2 == 1 { sum = sum.sub(term) } else { sum = sum.add(term) }
+        power = bdiv(power, n2)
+        k += 1
+    }
+    sum
+}
+
+priv fn compute_pi(w: u64) -> std.bigint.BigInt {
+    let wg = w + GUARD
+    let x = inverse_series(5, wg, true).mul(bigu(16)).sub(inverse_series(239, wg, true).mul(bigu(4)))
+    shift(x, 0 - wi(GUARD))
+}
+
+priv fn compute_ln2(w: u64) -> std.bigint.BigInt {
+    let wg = w + GUARD
+    let x = inverse_series(3, wg, false).mul(bigu(2))
+    shift(x, 0 - wi(GUARD))
+}
+
+/// π·2^w (Machin's formula).
+pub fn fixed_pi(mut c: Consts, w: u64) -> std.bigint.BigInt {
+    if c.pi_w < w || c.pi.is_zero() {
+        let target = w + w / 4 + 64
+        c.pi = compute_pi(target)
+        c.pi_w = target
+    }
+    shift(c.pi, wi(w) - wi(c.pi_w))
+}
+
+/// ln 2·2^w (ln 2 = 2 atanh(1/3)).
+pub fn fixed_ln2(mut c: Consts, w: u64) -> std.bigint.BigInt {
+    if c.ln2_w < w || c.ln2.is_zero() {
+        let target = w + w / 4 + 64
+        c.ln2 = compute_ln2(target)
+        c.ln2_w = target
+    }
+    shift(c.ln2, wi(w) - wi(c.ln2_w))
+}
+
+/// How many times to halve (or take the square root of) an argument before summing a series at
+/// `w` bits. About √w balances the series terms against the steps that undo the reduction.
+priv fn reductions(w: u64) -> u64 { w.to_f64().sqrt().to_u64() + 4 }
+
+/// exp(x)·2^w for x = X/2^w. The caller keeps the result size within the work limit.
+pub fn fixed_exp(mut c: Consts, x: std.bigint.BigInt, w: u64) -> std.bigint.BigInt {
+    let halvings = reductions(w)
+    // x = k ln 2 + r, |r| ≤ ln 2 / 2. The result is about 2^k, so k more bits keep its
+    // absolute error below 2^-w.
+    let k = div_round(shift(x, 64), fixed_ln2(mut c, w + 64))
+    let ki = k.to_i64_checked() ?? 0
+    let extra: u64 = if ki > 0 { ki.to_u64() } else { 0 }
+    let wg = w + GUARD + halvings + extra
+    let xg = shift(x, wi(wg - w))
+    let k_bits = k.bit_len()
+    let fine_ln2 = fixed_ln2(mut c, wg + k_bits + 2)
+    let r0 = xg.sub(shift(k.mul(fine_ln2), 0 - wi(k_bits + 2)))
+    // r / 2^halvings, then a Taylor series, then square `halvings` times.
+    let r = shift(r0, 0 - wi(halvings))
+    let unit = one_at(wg)
+    let sum = unit.clone()
+    let term = unit
+    let i: u64 = 1
+    loop {
+        term = bdiv(shift(term.mul(r), 0 - wi(wg)), bigu(i))
+        if term.is_zero() { break }
+        sum = sum.add(term)
+        i += 1
+    }
+    for _ in 0..halvings { sum = shift(sum.mul(sum), 0 - wi(wg)) }
+    shift(sum, ki - wi(wg - w))
+}
+
+/// ln(x)·2^w for x = X/2^w > 0.
+pub fn fixed_ln(mut c: Consts, x: std.bigint.BigInt, w: u64) -> std.bigint.BigInt {
+    let roots = reductions(w)
+    let wg = w + GUARD + roots
+    // x = y·2^b with y in [1/2, 1).
+    let b = bits(x) - wi(w)
+    let y = shift(x, wi(wg) - bits(x))
+    // ln y = 2^roots · ln(y^(1/2^roots)), and y^(1/2^roots) is close to 1.
+    for _ in 0..roots { y = isqrt(y.shl(wg)) }
+    let unit = one_at(wg)
+    // ln y = 2 atanh(z), z = (y - 1)/(y + 1).
+    let z = div_round(y.sub(unit).shl(wg), y.add(unit))
+    let z2 = shift(z.mul(z), 0 - wi(wg))
+    let power = z
+    let sum = std.bigint.BigInt.zero()
+    let k: u64 = 0
+    while !power.is_zero() {
+        sum = sum.add(bdiv(power, bigu(2 * k + 1)))
+        power = shift(power.mul(z2), 0 - wi(wg))
+        k += 1
+    }
+    let b_bits = big(b).bit_len()
+    let scaled_ln2 = shift(fixed_ln2(mut c, wg + b_bits + 2), 0 - wi(b_bits + 2))
+    let total = sum.shl(roots + 1).add(scaled_ln2.mul(big(b)))
+    shift(total, 0 - wi(wg - w))
+}
+
+/// Σ of a sine or cosine series: `term` is the first term, each next one is
+/// −term·r²/((k+1)(k+2)).
+priv fn trig_series(first: std.bigint.BigInt, k0: u64, r2: std.bigint.BigInt, wg: u64) -> std.bigint.BigInt {
+    let sum = std.bigint.BigInt.zero()
+    let term = first.clone()
+    let k = k0
+    while !term.is_zero() {
+        sum = sum.add(term)
+        term = bdiv(shift(term.mul(r2), 0 - wi(wg)), bigu((k + 1) * (k + 2))).neg()
+        k += 2
+    }
+    sum
+}
+
+/// (sin x·2^w, cos x·2^w) for x = X/2^w.
+pub fn fixed_sin_cos(mut c: Consts, x: std.bigint.BigInt, w: u64) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    let most = reductions(w)
+    // Guard bits: 2 per halving, and up to `most` more for the square root that gives sin.
+    let wg = w + GUARD + 3 * most
+    let xg = shift(x, wi(wg - w))
+    // x = n·π/2 + r, |r| ≤ π/4. π/2 needs about as many more bits as n has.
+    let ib = bits(xg) - wi(wg)
+    let int_bits: u64 = (if ib > 0 { ib.to_u64() } else { 0 }) + 2
+    let half_pi = fixed_pi(mut c, wg + int_bits).shr(1)
+    let n = div_round(shift(xg, wi(int_bits)), half_pi)
+    let r = xg.sub(shift(n.mul(half_pi), 0 - wi(int_bits)))
+    // A small r already makes the series converge fast, so it needs fewer halvings.
+    let sm = wi(wg) - bits(r)
+    let small: u64 = if sm > 0 { sm.to_u64() } else { 0 }
+    let halvings = if most > small { most - small } else { 0 }
+    let unit = one_at(wg)
+    let r2 = shift(r.mul(r), 0 - wi(wg))
+    let sin = std.bigint.BigInt.zero()
+    let cos = std.bigint.BigInt.zero()
+    if halvings == 0 {
+        sin = trig_series(r.clone(), 1, r2, wg)
+        cos = trig_series(unit.clone(), 0, r2, wg)
+    } else {
+        // d = 1 − cos(r/2^h) by its series, then d ← 2d(2 − d) h times gives 1 − cos r.
+        let t = shift(r, 0 - wi(halvings))
+        let t2 = shift(t.mul(t), 0 - wi(wg))
+        let d = trig_series(t2.shr(1), 2, t2, wg)
+        let two = unit.shl(1)
+        for _ in 0..halvings { d = shift(d.mul(two.sub(d)), 1 - wi(wg)) }
+        // sin r = ±√(d(2 − d)); |r| > 2^-most here, so the root loses at most `most` bits.
+        sin = isqrt(d.mul(two.sub(d)))
+        if r.is_neg() { sin = sin.neg() }
+        cos = unit.sub(d)
+    }
+    let quadrant = mod_floor(n, bigu(4)).to_u64_checked() ?? 0
+    let g = 0 - wi(wg - w)
+    match quadrant {
+        0 => (shift(sin, g), shift(cos, g))
+        1 => (shift(cos, g), shift(sin.neg(), g))
+        2 => (shift(sin.neg(), g), shift(cos.neg(), g))
+        _ => (shift(cos.neg(), g), shift(sin, g))
+    }
+}
+
+/// atan(x)·2^w for x = X/2^w.
+pub fn fixed_atan(mut c: Consts, x: std.bigint.BigInt, w: u64) -> std.bigint.BigInt {
+    let halvings = reductions(w)
+    let wg = w + GUARD + halvings
+    let unit = one_at(wg)
+    let xg = shift(x, wi(wg - w))
+    let negative = xg.is_neg()
+    xg = xg.abs()
+    // For x > 1, atan x = π/2 - atan(1/x).
+    let inverted = xg > unit
+    if inverted { xg = div_round(bigu(1).shl(2 * wg), xg) }
+    // atan x = 2 atan(x / (1 + √(1 + x²))), applied `halvings` times.
+    for _ in 0..halvings {
+        let x2 = shift(xg.mul(xg), 0 - wi(wg))
+        let root = isqrt(unit.add(x2).shl(wg))
+        xg = div_round(xg.shl(wg), unit.add(root))
+    }
+    let x2 = shift(xg.mul(xg), 0 - wi(wg))
+    let power = xg
+    let sum = std.bigint.BigInt.zero()
+    let k: u64 = 0
+    while !power.is_zero() {
+        let term = bdiv(power, bigu(2 * k + 1))
+        if k % 2 == 1 { sum = sum.sub(term) } else { sum = sum.add(term) }
+        power = shift(power.mul(x2), 0 - wi(wg))
+        k += 1
+    }
+    let result = sum.shl(halvings)
+    if inverted { result = fixed_pi(mut c, wg).shr(1).sub(result) }
+    if negative { result = result.neg() }
+    shift(result, 0 - wi(wg - w))
+}

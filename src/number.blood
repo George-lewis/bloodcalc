@@ -1,0 +1,306 @@
+// Numbers: exact rationals, forms, computed reals and complex numbers (spec §3.1–§3.2, §3.10).
+//
+// Each operation produces the most exact kind it can, by the rules of spec §3.1.1 (ops.blood).
+// Decisions about computed reals are bounded by `compare_digits` (decide.blood), and values are
+// shown by the rules of §3.2 (format.blood).
+namespace bloodcalc
+
+/// The session's values of the computation settings that a `with` clause changed (spec
+/// §2.5.3): `.None` (or `false`) for a setting that it did not change.
+@derive(Copy, Eq)
+pub struct Watch {
+    pub complex: bool
+    pub compare: bool
+    pub compare_digits: Option<u32>
+    pub exact_bits: Option<u64>
+    pub max_depth: Option<u32>
+}
+
+pub fn Watch.nothing() -> Watch {
+    Watch { complex: false, compare: false, compare_digits: .None, exact_bits: .None, max_depth: .None }
+}
+
+pub fn Watch.any(w: Watch) -> bool {
+    w.complex || w.compare || w.compare_digits.is_some() || w.exact_bits.is_some() || w.max_depth.is_some()
+}
+
+/// The computation settings of a `with` clause whose value made a difference.
+@derive(Copy, Eq)
+pub struct Used {
+    pub complex: bool
+    pub compare: bool
+    pub compare_digits: bool
+    pub exact_bits: bool
+    pub max_depth: bool
+}
+
+pub fn Used.nothing() -> Used {
+    Used { complex: false, compare: false, compare_digits: false, exact_bits: false, max_depth: false }
+}
+
+/// The settings the number engine reads (spec §3.9), what a `with` clause watches, and the
+/// constants computed so far.
+pub struct Ctx {
+    /// The size limit for rationals and form coefficients, in bits.
+    pub exact_bits: u64
+    /// Digits computed before a decision counts as undecidable.
+    pub compare_digits: u32
+    /// `compare strict`: an undecidable decision is an error instead of being marked.
+    pub strict: bool
+    /// `complex on`: a real function outside its real domain gives a complex result.
+    pub complex: bool
+    pub watch: Watch
+    pub used: Used
+    pub consts: Consts
+}
+
+pub fn Ctx.defaults() -> Ctx {
+    Ctx {
+        exact_bits: 65_536
+        compare_digits: 100
+        strict: false
+        complex: false
+        watch: Watch.nothing()
+        used: Used.nothing()
+        consts: Consts.empty()
+    }
+}
+
+pub fn Ctx.watching_exact_bits(c: Ctx) -> bool { c.watch.exact_bits.is_some() }
+
+/// An exact result of at most `estimate` bits was allowed.
+pub fn Ctx.note_exact_size(mut c: Ctx, estimate: u64) {
+    if c.watch.exact_bits is .Some(limit) {
+        if estimate > limit { c.used.exact_bits = true }
+    }
+}
+
+/// A real function was given a real argument outside its real domain: the `complex` setting
+/// decided between an error and a complex result.
+pub fn Ctx.complex_mode(mut c: Ctx) -> bool {
+    if c.watch.complex { c.used.complex = true }
+    c.complex
+}
+
+/// A comparison ran out of digits.
+pub fn Ctx.note_tolerance(mut c: Ctx) {
+    if c.watch.compare { c.used.compare = true }
+    if c.watch.compare_digits.is_some() { c.used.compare_digits = true }
+}
+
+/// A call went `depth` calls deep.
+pub fn Ctx.note_call_depth(mut c: Ctx, depth: u64) {
+    if c.watch.max_depth is .Some(limit) {
+        if depth > limit.to_u64() { c.used.max_depth = true }
+    }
+}
+
+// ---- errors ----
+
+@derive(Copy, Eq, Show)
+pub enum NumKind {
+    /// The result could pass `exact_bits`.
+    SizeLimit
+    /// No real result (spec §4).
+    Domain
+    /// No real result, but `complex on` would give a complex one (spec §3.10).
+    NotReal
+    /// Strict mode: the two sides agree to `compare_digits` digits.
+    Undecidable
+    TooComplexKind
+    /// The user cancelled the statement (spec §5.3).
+    Interrupted
+}
+
+/// Why an operation failed: the message of spec §6.1, and a note when a decision was
+/// approximate.
+@derive(Eq, Show)
+pub struct NumError {
+    pub kind: NumKind
+    pub message: str
+    pub note: Option<str>
+}
+
+pub fn num_error(kind: NumKind, message: str) -> NumError {
+    NumError { kind, message: message.clone(), note: .None }
+}
+
+pub fn domain(message: str) -> NumError { num_error(.Domain, message) }
+
+pub fn size_limit(bits: u64) -> NumError { num_error(.SizeLimit, "result would exceed $bits bits") }
+
+pub fn undecidable(digits: u32) -> NumError {
+    num_error(.Undecidable, "cannot decide whether the two sides are equal (they agree to $digits digits)")
+}
+
+// ---- constants (spec §3.1.2) ----
+
+/// A constant K of a form c·K. Every constant is positive.
+@derive(Eq)
+pub enum Constant {
+    Pi
+    /// √n, n ≥ 2 square-free.
+    Sqrt(std.bigint.BigInt)
+    /// e^r, r ≠ 0.
+    Exp(rational.Rational)
+    /// ln n, n ≥ 2 not a perfect power.
+    Ln(std.bigint.BigInt)
+}
+
+pub fn Constant.to_real(k: Constant) -> Real fails { NumError } {
+    match k {
+        .Pi => real_pi()
+        .Sqrt(n) => real_sqrt(real_rational(q_big(n)))?
+        .Exp(r) => real_exp(real_rational(r))?
+        .Ln(n) => real_ln(real_rational(q_big(n)))?
+    }
+}
+
+// ---- numbers ----
+
+pub struct Parts2 {
+    pub re: Number
+    pub im: Number
+}
+
+pub enum Value {
+    Rat(rational.Rational)
+    /// coefficient × constant; the coefficient is never 0.
+    Form { c: rational.Rational, k: Constant }
+    RealV(Real)
+    /// re + im·i. Neither part is complex, and im is never exactly 0: such a value is real.
+    Complex(Box<Parts2>)
+}
+
+/// A number (spec §3.1), real or complex (§3.10), with the approximately decided mark (§3.1.3).
+pub struct Number {
+    pub value: Value
+    pub marked: bool
+}
+
+pub fn num_rational(x: rational.Rational) -> Number { Number { value: .Rat(x.clone()), marked: false } }
+
+pub fn num_int(n: i64) -> Number { num_rational(q_int(n)) }
+
+pub fn num_big(n: std.bigint.BigInt) -> Number { num_rational(q_big(n)) }
+
+pub fn num_zero() -> Number { num_int(0) }
+
+pub fn num_one() -> Number { num_int(1) }
+
+/// c·K, normalised: a zero coefficient gives 0, and `e^0` gives the coefficient.
+pub fn num_form(c: rational.Rational, k: Constant) -> Number {
+    if c.is_zero() { return num_zero() }
+    if k is .Exp(r) {
+        if r.is_zero() { return num_rational(c) }
+    }
+    Number { value: .Form { c: c.clone(), k: k.clone() }, marked: false }
+}
+
+pub fn num_real(move x: Real) -> Number { Number { value: .RealV(x), marked: false } }
+
+pub fn num_pi() -> Number { num_form(q_int(1), .Pi) }
+
+pub fn num_tau() -> Number { num_form(q_int(2), .Pi) }
+
+pub fn num_e() -> Number { num_form(q_int(1), .Exp(q_int(1))) }
+
+/// φ = (1 + √5)/2: a computed real, because it is a sum (spec §3.1.2).
+pub fn num_phi() -> Number fails { NumError } {
+    let root5 = real_sqrt(real_integer(5))?
+    let sum = real_add(real_integer(1), root5)?
+    num_real(real_scale(sum, -1)?)
+}
+
+/// The same value, marked if `mark` is set.
+pub fn Number.marked_if(move x: Number, mark: bool) -> Number {
+    let out = x
+    out.marked = out.marked || mark
+    out
+}
+
+/// The exact rational value, if this is a rational.
+pub fn Number.as_rational(x: Number) -> Option<rational.Rational> {
+    if x.value is .Rat(r) { .Some(r.clone()) } else { .None }
+}
+
+pub fn Number.is_rational(x: Number) -> bool { x.value is .Rat(_) }
+
+/// True if this is exactly 1 and not marked.
+pub fn Number.is_exactly_one(x: Number) -> bool {
+    if x.marked { return false }
+    if x.value is .Rat(r) { r.is_one() } else { false }
+}
+
+/// True if this is exactly 0.
+pub fn Number.is_exactly_zero(x: Number) -> bool {
+    if x.value is .Rat(r) { r.is_zero() } else { false }
+}
+
+pub fn Number.is_complex(x: Number) -> bool { x.value is .Complex(_) }
+
+/// The value of a decimal literal: `digits` × 10^`exponent` (spec §2.2.2), checked against
+/// the size limit before it is computed.
+pub fn num_decimal(all: str, exponent: std.bigint.BigInt, mut ctx: Ctx) -> Number fails { NumError } {
+    let digits = trim_start_byte(all, '0')
+    let significant = trim_end_byte(digits, '0')
+    if significant.is_empty() { return num_zero() }
+    let e = exponent.add(bigu(digits.len() - significant.len()))
+    let mantissa = std.bigint.BigInt.parse(significant) ?? std.bigint.BigInt.zero()
+    // 10^k has more than 3.32·k bits; refuse before building it.
+    let k = e.abs().to_u64_checked() ?? 0xFFFF_FFFF_FFFF_FFFFu64
+    let power_bits = k.to_f64() * 3.321928094887362
+    let room = (ctx.exact_bits + mantissa.bit_len()).to_f64()
+    if power_bits > room + 1.0 { fail size_limit(ctx.exact_bits) }
+    let power = ten_pow(k)
+    let x = if e.is_neg() { q_new(mantissa, power) } else { q_big(mantissa.mul(power)) }
+    check_size(mut ctx, x)?
+    num_rational(x)
+}
+
+/// The value of a based literal (spec §2.2.2): `int.frac` in base `radix`.
+pub fn num_based(radix: u32, int: str, frac: str, mut ctx: Ctx) -> Number fails { NumError } {
+    let all = "$int$frac".lower()
+    let digits = if all.is_empty() { "0" } else { all }
+    let n = parse_radix_digits(digits, radix.to_u64())
+    let scale = bigu(radix.to_u64()).pow(frac.len().to_u32())
+    let x = q_new(n, scale)
+    check_size(mut ctx, x)?
+    num_rational(x)
+}
+
+/// The integer with these digits (0-9, a-z) in base `radix`; other characters are skipped.
+pub fn parse_radix_digits(digits: str, radix: u64) -> std.bigint.BigInt {
+    // Groups of digits that fit in a u64, then one multiplication per group.
+    let n = std.bigint.BigInt.zero()
+    let group: u64 = 0
+    let scale: u64 = 1
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'z' { (b - 'a').to_u64() + 10 } else { 99 }
+        if d >= radix { continue }
+        group = group * radix + d
+        scale = scale * radix
+        if scale > 0xFFFF_FFFF_FFFFu64 {
+            n = n.mul(bigu(scale)).add(bigu(group))
+            group = 0
+            scale = 1
+        }
+    }
+    if scale > 1 { n = n.mul(bigu(scale)).add(bigu(group)) }
+    n
+}
+
+/// The value as a computed real. Complex values have none: the operations that take them
+/// handle them before they get here.
+pub fn Number.to_real(x: Number, mut ctx: Ctx) -> Real fails { NumError } {
+    match x.value {
+        .Rat(r) => real_rational(r.clone())
+        .Form { c, k } => {
+            let kr = k.to_real()?
+            if c.is_one() { kr } else { real_mul(real_rational(c.clone()), kr)? }
+        }
+        .RealV(r) => r.clone()
+        .Complex(_) => fail domain("this needs a real number, got ${brief(x, mut ctx)}")
+    }
+}

@@ -1,0 +1,367 @@
+// Complex numbers (spec §3.10): a pair of real numbers, re + im·i, each a rational, form or
+// computed real, so that Gaussian rationals and many forms stay exact.
+//
+// Each function is built from the real operations on the two parts, so exactness follows the
+// rules of §3.1.1 part by part. Functions give principal values (§3.10.3).
+namespace bloodcalc
+
+/// True for an exact 0.
+priv fn exact_zero(x: Number) -> bool { x.is_exactly_zero() }
+
+priv fn num_half() -> Number { num_rational(q_half()) }
+
+/// re + im·i. A real number when im is exactly 0 (spec §3.10.1).
+pub fn make_complex(move re: Number, move im: Number) -> Number {
+    if exact_zero(im) { return re.marked_if(im.marked) }
+    let marked = re.marked || im.marked
+    Number { value: .Complex(Box.new(Parts2 { re, im })), marked }
+}
+
+/// The constant `i`.
+pub fn num_i() -> Number { make_complex(num_zero(), num_one()) }
+
+/// The real and imaginary parts; the imaginary part of a real number is 0.
+pub fn Number.re_im(x: Number) -> (Number, Number) {
+    if x.value is .Complex(p) {
+        let parts = p.view()
+        return (parts.re.clone().marked_if(x.marked), parts.im.clone().marked_if(x.marked))
+    }
+    (x.clone(), num_zero())
+}
+
+// ---- builtins of §4.2.6 ----
+
+pub fn Number.re(x: Number) -> Number { x.re_im().0 }
+
+pub fn Number.im(x: Number) -> Number { x.re_im().1 }
+
+pub fn Number.conj(x: Number) -> Number fails { NumError } {
+    let (a, b) = x.re_im()
+    make_complex(a, b.negate()?)
+}
+
+/// The angle in (−π, π]. 0 has none.
+pub fn Number.arg(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let (a, b) = x.re_im()
+    if exact_zero(a) && exact_zero(b) { fail domain("arg needs a value other than 0") }
+    num_atan2(b, a, mut ctx)?
+}
+
+/// cos θ + i sin θ, which is e^(iθ).
+pub fn Number.cis(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    num_i().mul(x, mut ctx)?.exp(mut ctx)?
+}
+
+/// The size used to choose a display unit: |z| for a complex number (spec §7.5.2).
+pub fn Number.magnitude(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if x.is_complex() {
+        let (a, b) = x.re_im()
+        return a.hypot(b, mut ctx)?
+    }
+    x.clone()
+}
+
+// ---- arithmetic ----
+
+pub fn c_add(x: Number, y: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let (a, b) = x.re_im()
+    let (c, d) = y.re_im()
+    make_complex(a.add(c, mut ctx)?, b.add(d, mut ctx)?)
+}
+
+pub fn c_mul(x: Number, y: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let (a, b) = x.re_im()
+    let (c, d) = y.re_im()
+    if !y.is_complex() { return make_complex(a.mul(y, mut ctx)?, b.mul(y, mut ctx)?) }
+    if !x.is_complex() { return make_complex(x.mul(c, mut ctx)?, x.mul(d, mut ctx)?) }
+    // (a + bi)(c + di) = (ac − bd) + (ad + bc)i
+    let re = a.mul(c, mut ctx)?.sub(b.mul(d, mut ctx)?, mut ctx)?
+    let im = a.mul(d, mut ctx)?.add(b.mul(c, mut ctx)?, mut ctx)?
+    make_complex(re, im)
+}
+
+pub fn c_div(x: Number, y: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if !y.is_complex() {
+        let (a, b) = x.re_im()
+        return make_complex(a.div(y, mut ctx)?, b.div(y, mut ctx)?)
+    }
+    // z / w = z·conj(w) / |w|²; |w|² ≠ 0, since the imaginary part of w is not 0.
+    let (c, d) = y.re_im()
+    let size = c.mul(c, mut ctx)?.add(d.mul(d, mut ctx)?, mut ctx)?
+    x.mul(y.conj()?, mut ctx)?.div(size, mut ctx)?
+}
+
+/// z^k for an integer k, by repeated squaring: exact where the parts allow.
+pub fn c_pow_int(x: Number, k: std.bigint.BigInt, mut ctx: Ctx) -> Number fails { NumError } {
+    let e = k.abs().to_u64_checked() ?? { fail too_complex_precision() }
+    if e >= 0x4000_0000_0000_0000u64 { fail too_complex_precision() }
+    let result = num_one()
+    let base = x.clone()
+    while e > 0 {
+        if e & 1 == 1 { result = result.mul(base, mut ctx)? }
+        e = e >> 1
+        if e > 0 { base = base.mul(base, mut ctx)? }
+    }
+    if k.is_neg() { num_one().div(result, mut ctx)? } else { result }
+}
+
+/// z^w, the principal value e^(w·ln z) (spec §3.10.3), for a complex z or w, or a negative z
+/// with a non-integer w.
+pub fn c_pow(x: Number, w: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if w.value is .Rat(k) {
+        if k.is_int() { return c_pow_int(x, k.num(), mut ctx)? }
+        // z^(n/2) through the exact square root: (3 + 4i)^0.5 = 2 + i.
+        if k.den() == bigu(2) { return c_pow_int(c_sqrt(x, mut ctx)?, k.num(), mut ctx)? }
+    }
+    if !x.is_complex() {
+        if decide_sign(x, mut ctx)?.ordering == .Equal {
+            // 0^w: 0 if re(w) > 0.
+            if decide_sign(w.re(), mut ctx)?.ordering == .Greater { return num_zero() }
+            fail domain("^ needs an exponent with a positive real part for a base of 0")
+        }
+    }
+    w.mul(c_ln(x, mut ctx)?, mut ctx)?.exp(mut ctx)?
+}
+
+// ---- functions (spec §3.10.3) ----
+
+/// The principal square root; also of a negative real number.
+pub fn c_sqrt(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if !x.is_complex() {
+        if decide_sign(x, mut ctx)?.ordering == .Less {
+            return make_complex(num_zero(), x.negate()?.sqrt(mut ctx)?)
+        }
+        return x.sqrt(mut ctx)?
+    }
+    // √(a + bi) = √((|z| + a)/2) ± i·√((|z| − a)/2), with the sign of b.
+    let (a, b) = x.re_im()
+    let size = a.hypot(b, mut ctx)?
+    let re = size.add(a, mut ctx)?.mul(num_half(), mut ctx)?.sqrt(mut ctx)?
+    let im = size.sub(a, mut ctx)?.mul(num_half(), mut ctx)?.sqrt(mut ctx)?
+    let s = decide_sign(b, mut ctx)?
+    let im2 = if s.ordering == .Less { im.negate()? } else { im }
+    make_complex(re, im2).marked_if(s.marked)
+}
+
+/// The principal natural logarithm: ln|z| + i·arg z; also of a negative real number.
+pub fn c_ln(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if !x.is_complex() {
+        if decide_sign(x, mut ctx)?.ordering == .Less {
+            return make_complex(x.negate()?.ln(mut ctx)?, num_pi())
+        }
+        return x.ln(mut ctx)?
+    }
+    let (a, b) = x.re_im()
+    make_complex(a.hypot(b, mut ctx)?.ln(mut ctx)?, num_atan2(b, a, mut ctx)?)
+}
+
+/// e^(a + bi) = e^a (cos b + i sin b).
+pub fn c_exp(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let (a, b) = x.re_im()
+    let size = a.exp(mut ctx)?
+    make_complex(size.mul(b.cos(mut ctx)?, mut ctx)?, size.mul(b.sin(mut ctx)?, mut ctx)?)
+}
+
+/// sin(a + bi) = sin a cosh b + i cos a sinh b.
+pub fn c_sin(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let (a, b) = x.re_im()
+    let re = a.sin(mut ctx)?.mul(b.cosh(mut ctx)?, mut ctx)?
+    let im = a.cos(mut ctx)?.mul(b.sinh(mut ctx)?, mut ctx)?
+    make_complex(re, im)
+}
+
+/// cos(a + bi) = cos a cosh b − i sin a sinh b.
+pub fn c_cos(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let (a, b) = x.re_im()
+    let re = a.cos(mut ctx)?.mul(b.cosh(mut ctx)?, mut ctx)?
+    let im = a.sin(mut ctx)?.mul(b.sinh(mut ctx)?, mut ctx)?.negate()?
+    make_complex(re, im)
+}
+
+/// sinh(a + bi) = sinh a cos b + i cosh a sin b.
+pub fn c_sinh(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let (a, b) = x.re_im()
+    let re = a.sinh(mut ctx)?.mul(b.cos(mut ctx)?, mut ctx)?
+    let im = a.cosh(mut ctx)?.mul(b.sin(mut ctx)?, mut ctx)?
+    make_complex(re, im)
+}
+
+/// cosh(a + bi) = cosh a cos b + i sinh a sin b.
+pub fn c_cosh(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let (a, b) = x.re_im()
+    let re = a.cosh(mut ctx)?.mul(b.cos(mut ctx)?, mut ctx)?
+    let im = a.sinh(mut ctx)?.mul(b.sin(mut ctx)?, mut ctx)?
+    make_complex(re, im)
+}
+
+/// asin z = −i·ln(iz + √(1 − z²)); also of a real number outside [−1, 1].
+pub fn c_asin(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let rest = c_sqrt(num_one().sub(x.mul(x, mut ctx)?, mut ctx)?, mut ctx)?
+    let inner = num_i().mul(x, mut ctx)?.add(rest, mut ctx)?
+    c_ln(inner, mut ctx)?.mul(num_i().negate()?, mut ctx)?
+}
+
+/// atan z = (i/2)·(ln(1 − iz) − ln(1 + iz)). Not defined at ±i.
+pub fn c_atan(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let iz = num_i().mul(x, mut ctx)?
+    let low = num_one().sub(iz, mut ctx)?
+    let high = num_one().add(iz, mut ctx)?
+    if exact_zero(low) || exact_zero(high) { fail domain("atan is undefined at i and -i") }
+    let difference = c_ln(low, mut ctx)?.sub(c_ln(high, mut ctx)?, mut ctx)?
+    difference.mul(num_i().mul(num_half(), mut ctx)?, mut ctx)?
+}
+
+/// `==` and `≠` compare both parts; complex numbers have no order (spec §3.10.2).
+pub fn c_compare(a: Number, b: Number, accept: [Ordering], mut ctx: Ctx) -> Number fails { NumError } {
+    let equal_only = accept.len() == 1 && accept[0] == .Equal
+    let unequal_only = accept.len() == 2 && accept[0] == .Less && accept[1] == .Greater
+    if !equal_only && !unequal_only {
+        let e = domain("complex numbers have no order")
+        e.note = .Some("compare them with == or ≠, or compare abs, re or im")
+        fail e
+    }
+    let (ar, ai) = a.re_im()
+    let (br, bi) = b.re_im()
+    let re = decide_compare(ar, br, mut ctx)?
+    let mark = a.marked || b.marked || re.marked
+    let same = re.ordering == .Equal
+    if same {
+        let im = decide_compare(ai, bi, mut ctx)?
+        mark = mark || im.marked
+        same = im.ordering == .Equal
+    }
+    num_int(if same == equal_only { 1 } else { 0 }).marked_if(mark)
+}
+
+// ---- how complex numbers are shown (spec §3.10.4) ----
+
+/// `text` as an imaginary part: `2i`, `i`, `-i`, `√2 i`, `3/4 i`. The `i` is written directly
+/// after a plain decimal, and after a space otherwise.
+pub fn imaginary(text: str) -> str {
+    let negative = text.starts_with("-")
+    let sign = if negative { "-" } else { "" }
+    let body: str = if negative { text[1..].clone() } else { text.clone() }
+    if body == "1" { return "${sign}i" }
+    let plain = true
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if !((b >= '0' && b <= '9') || b == '.') { plain = false }
+    }
+    if plain { "$sign${body}i" } else { "$sign$body i" }
+}
+
+/// `re + im i` or `re - im i`, or only the imaginary part when there is no real one.
+pub fn rectangular(re: Option<str>, im: str) -> str {
+    let it = imaginary(im)
+    let .Some(r) = re else { return it }
+    if it.starts_with("-") { return "$r - ${it[1..]}" }
+    "$r + $it"
+}
+
+/// The text of a part: the exact one if there is one, else the rounded one.
+priv fn either(p: Parts) -> str {
+    if p.exact is .Some(e) { return e.clone() }
+    if p.approx is .Some(a) { return a.clone() }
+    ""
+}
+
+@derive(Copy, Eq)
+priv enum Join { Rect, RectAlone, Angle, ExpForm }
+
+priv fn join_parts(how: Join, a: str, b: str) -> str {
+    match how {
+        .Rect => rectangular(.Some(a.clone()), b)
+        .RectAlone => rectangular(.None, a)
+        .Angle => "$a∠$b°"
+        .ExpForm => {
+            let power = "e^(${imaginary(b)})"
+            if a == "1" { power } else { "$a $power" }
+        }
+    }
+}
+
+/// Two parts joined into one: exact if both are, rounded if either is.
+priv fn combine(a: Parts, b: Parts, how: Join) -> Parts {
+    let exact: Option<str> = .None
+    if a.exact is .Some(x) {
+        if b.exact is .Some(y) { exact = .Some(join_parts(how, x, y)) }
+    }
+    let approx: Option<str> = .None
+    if a.approx.is_some() || b.approx.is_some() {
+        let x = a.approx ?? either(a)
+        let y = b.approx ?? either(b)
+        approx = .Some(join_parts(how, x, y))
+    }
+    Parts { exact, approx, marked: a.marked || b.marked }
+}
+
+/// The result format of re + im·i: rectangular, or polar with the `polar` setting.
+pub fn complex_parts(x: Number, style: Style, mut ctx: Ctx) -> Parts fails { NumError } {
+    let (re, im) = x.re_im()
+    let p = match style.polar {
+        .Off => {
+            let imaginary_part = number_parts(im, style, mut ctx)?
+            if exact_zero(re) {
+                combine(imaginary_part, imaginary_part, .RectAlone)
+            } else {
+                combine(number_parts(re, style, mut ctx)?, imaginary_part, .Rect)
+            }
+        }
+        _ => {
+            let size = number_parts(re.hypot(im, mut ctx)?, style, mut ctx)?
+            let angle = num_atan2(im, re, mut ctx)?
+            if style.polar == .Angle {
+                let degrees = angle.mul(num_int(180), mut ctx)?.div(num_pi(), mut ctx)?
+                combine(size, number_parts(degrees, style, mut ctx)?, .Angle)
+            } else {
+                combine(size, number_parts(angle, style, mut ctx)?, .ExpForm)
+            }
+        }
+    }
+    p.marked = p.marked || x.marked
+    p
+}
+
+/// Both parts rounded to `precision` digits, rectangular (spec §5.10.1).
+pub fn complex_compact(x: Number, precision: u32, scientific: bool, power: bool, mut ctx: Ctx) -> str fails { NumError } {
+    let (re, im) = x.re_im()
+    let it = compact(im, precision, scientific, power, mut ctx)?
+    if exact_zero(re) { return rectangular(.None, it) }
+    rectangular(.Some(compact(re, precision, scientific, power, mut ctx)?), it)
+}
+
+priv fn strip_approx(t: str) -> str { if t.starts_with("≈ ") { t["≈ ".len()..].clone() } else { t.clone() } }
+
+/// A short rendering for messages: `1 + 2i`, `≈ 0.54 + 0.84i`.
+pub fn complex_brief(x: Number, mut ctx: Ctx) -> str {
+    let (re, im) = x.re_im()
+    let r = brief(re, mut ctx)
+    let i = brief(im, mut ctx)
+    let rounded = r.starts_with("≈ ") || i.starts_with("≈ ")
+    let rs: Option<str> = if r == "0" { .None } else { .Some(strip_approx(r)) }
+    let text = rectangular(rs, strip_approx(i))
+    if rounded { "≈ $text" } else { text }
+}
+
+/// Each part in another base (spec §3.10.4): `0x3 + 0x4 i`.
+pub fn complex_in_radix(x: Number, radix: u32, precision: u32, mut ctx: Ctx) -> Shown fails { NumError } {
+    let (re, im) = x.re_im()
+    let i = in_radix(im, radix, precision, mut ctx)?
+    // `i`, not `0x1 i`.
+    if im.value is .Rat(unit) {
+        if unit.abs().is_one() { i.text = if unit.is_neg() { "-1" } else { "1" } }
+    }
+    if exact_zero(re) {
+        return Shown { text: rectangular(.None, i.text), rounded: i.rounded, marked: i.marked }
+    }
+    let r = in_radix(re, radix, precision, mut ctx)?
+    Shown { text: rectangular(.Some(r.text.clone()), i.text), rounded: i.rounded || r.rounded, marked: i.marked || r.marked }
+}
+
+/// Both parts rounded to `precision` digits in another base.
+pub fn complex_compact_in_radix(x: Number, radix: u32, precision: u32, scientific: bool, mut ctx: Ctx) -> str fails { NumError } {
+    let (re, im) = x.re_im()
+    let it = compact_in_radix(im, radix, precision, scientific, mut ctx)?
+    if exact_zero(re) { return rectangular(.None, it) }
+    rectangular(.Some(compact_in_radix(re, radix, precision, scientific, mut ctx)?), it)
+}

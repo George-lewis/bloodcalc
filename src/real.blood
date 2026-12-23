@@ -1,0 +1,510 @@
+// Computed reals (spec §3.1): values that produce as many correct digits as are asked for.
+//
+// A computed real is a graph of operations. Its digits are found with ball arithmetic: the
+// whole graph is evaluated bottom-up at one working precision W, and every intermediate result
+// is a midpoint with about W significant bits plus a proven bound on its error (the radius). If
+// the result's radius is too wide for the digits needed, W is doubled and the graph is
+// evaluated again. Digits are only given once the radius proves them.
+//
+// The graph is held flat: `nodes` in post-order, each child before its parents, with the root
+// last. Evaluation is one loop over the nodes, so the native stack does not grow with the depth
+// of a value. A value used twice in one operation is shared; values combined from separate
+// operations are copied.
+namespace bloodcalc
+
+/// The most nodes a computed real may be built from.
+pub const MAX_NODES: u64 = 100_000
+/// The deepest a computed real may be nested.
+pub const MAX_DEPTH: u32 = 10_000
+/// The working precision any single step may use.
+pub const MAX_STEP_BITS: i64 = 262_144
+/// The working precision past which `enclose` gives up.
+pub const MAX_WORKING_BITS: u64 = 524_288
+
+/// The bound on a kernel's own error, in units of its last place.
+priv const KERNEL_ULPS: u64 = 4
+
+/// A computation went past a work limit (spec §3.1).
+@derive(Copy, Eq, Show)
+pub enum TooComplex {
+    Nodes
+    Depth
+    Precision
+}
+
+@derive(Copy, Eq, Show)
+pub enum ROp {
+    Rat
+    Pi
+    Add
+    Neg
+    Abs
+    Mul
+    /// 1/x. Only made for a value proven non-zero.
+    Inv
+    /// x·2^n.
+    Shift
+    /// √x. Only made for a value proven non-negative.
+    Sqrt
+    Exp
+    /// ln x. Only made for a value proven positive.
+    Ln
+    Sin
+    Cos
+    Atan
+}
+
+@derive(Eq)
+pub struct RNode {
+    pub op: ROp
+    /// Children, as indices of earlier nodes.
+    pub a: u64
+    pub b: u64
+    /// The shift of `Shift`.
+    pub n: i64
+    /// The value of `Rat`.
+    pub value: rational.Rational
+    pub depth: u32
+}
+
+@derive(Eq)
+pub struct Real {
+    pub nodes: Vec<RNode>
+}
+
+priv fn ROp.arity(op: ROp) -> u64 {
+    match op {
+        .Rat | .Pi => 0
+        .Add | .Mul => 2
+        _ => 1
+    }
+}
+
+priv fn leaf(op: ROp, value: rational.Rational) -> Real {
+    Real { nodes: [RNode { op, a: 0, b: 0, n: 0, value: value.clone(), depth: 1 }] }
+}
+
+pub fn real_rational(value: rational.Rational) -> Real { leaf(.Rat, value) }
+
+pub fn real_integer(n: i64) -> Real { leaf(.Rat, q_int(n)) }
+
+pub fn real_pi() -> Real { leaf(.Pi, rational.Rational.zero()) }
+
+pub fn Real.depth(x: Real) -> u32 { x.nodes[x.nodes.len() - 1].depth }
+
+priv fn too_complex(reason: TooComplex) -> NumError {
+    let why = match reason {
+        .Depth => "more than $MAX_DEPTH levels deep"
+        .Nodes => "more than $MAX_NODES operations"
+        .Precision => "it needs more than $MAX_STEP_BITS bits of precision"
+    }
+    num_error(.TooComplexKind, "this value is too complex to compute ($why)")
+}
+
+/// Appends the nodes of `x` to `out`, and returns the index of its root there.
+priv fn append(mut out: Vec<RNode>, x: Real) -> u64 {
+    let off = out.len()
+    for node in x.nodes {
+        let arity = node.op.arity()
+        out.push(RNode {
+            op: node.op
+            a: if arity >= 1 { node.a + off } else { 0 }
+            b: if arity >= 2 { node.b + off } else { 0 }
+            n: node.n
+            value: node.value.clone()
+            depth: node.depth
+        })
+    }
+    out.len() - 1
+}
+
+priv fn finish(move nodes: Vec<RNode>, op: ROp, a: u64, b: u64, n: i64) -> Real fails { NumError } {
+    let da = nodes[a].depth
+    let db = if op.arity() >= 2 { nodes[b].depth } else { 0 }
+    let depth = 1 + (if da > db { da } else { db })
+    if depth > MAX_DEPTH { fail too_complex(.Depth) }
+    if nodes.len() + 1 > MAX_NODES { fail too_complex(.Nodes) }
+    let out = nodes
+    out.push(RNode { op, a, b, n, value: rational.Rational.zero(), depth })
+    Real { nodes: out }
+}
+
+priv fn unary(x: Real, op: ROp, n: i64) -> Real fails { NumError } {
+    let nodes = x.nodes.clone()
+    let a = nodes.len() - 1
+    finish(move nodes, op, a, 0, n)?
+}
+
+priv fn binary(x: Real, y: Real, op: ROp) -> Real fails { NumError } {
+    let nodes = x.nodes.clone()
+    let a = nodes.len() - 1
+    if x == y { return finish(move nodes, op, a, a, 0)? }
+    let b = append(mut nodes, y)
+    finish(move nodes, op, a, b, 0)?
+}
+
+pub fn real_add(a: Real, b: Real) -> Real fails { NumError } { binary(a, b, .Add)? }
+pub fn real_sub(a: Real, b: Real) -> Real fails { NumError } { binary(a, real_neg(b)?, .Add)? }
+pub fn real_neg(a: Real) -> Real fails { NumError } { unary(a, .Neg, 0)? }
+pub fn real_abs(a: Real) -> Real fails { NumError } { unary(a, .Abs, 0)? }
+pub fn real_mul(a: Real, b: Real) -> Real fails { NumError } { binary(a, b, .Mul)? }
+/// 1/a, for `a` proven non-zero.
+pub fn real_inv(a: Real) -> Real fails { NumError } { unary(a, .Inv, 0)? }
+/// a·2^n.
+pub fn real_scale(a: Real, n: i64) -> Real fails { NumError } { unary(a, .Shift, n)? }
+/// √a, for `a` proven non-negative.
+pub fn real_sqrt(a: Real) -> Real fails { NumError } { unary(a, .Sqrt, 0)? }
+pub fn real_exp(a: Real) -> Real fails { NumError } { unary(a, .Exp, 0)? }
+/// ln a, for `a` proven positive.
+pub fn real_ln(a: Real) -> Real fails { NumError } { unary(a, .Ln, 0)? }
+pub fn real_sin(a: Real) -> Real fails { NumError } { unary(a, .Sin, 0)? }
+pub fn real_cos(a: Real) -> Real fails { NumError } { unary(a, .Cos, 0)? }
+pub fn real_atan(a: Real) -> Real fails { NumError } { unary(a, .Atan, 0)? }
+
+// ---- radii ----
+
+/// An upper bound m·2^e on an error, with a mantissa below 2^32. Every operation rounds up.
+@derive(Copy, Eq)
+pub struct Rad {
+    pub m: u64
+    pub e: i64
+}
+
+priv fn rad_zero() -> Rad { Rad { m: 0, e: 0 } }
+
+/// 2^e.
+priv fn rad_pow2(e: i64) -> Rad { Rad { m: 1, e } }
+
+/// Rounds a mantissa up to 32 bits.
+priv fn rad_norm(v: u64, e: i64) -> Rad {
+    let b = 64 - v.leading_zeros()
+    if b <= 32 { return Rad { m: v, e } }
+    let s = b - 32
+    let m = v >> s
+    if (m << s) != v { m += 1 }
+    if m >= 0x1_0000_0000 { return Rad { m: m >> 1, e: e + s.to_i64() + 1 } }
+    Rad { m, e: e + s.to_i64() }
+}
+
+/// An upper bound on |m|·2^e.
+priv fn rad_of(m: std.bigint.BigInt, e: i64) -> Rad {
+    let b = bits(m)
+    if b <= 64 { return rad_norm(m.abs().to_u64_checked() ?? 0xFFFF_FFFF_FFFF_FFFFu64, e) }
+    let s = b - 40
+    let top = (m.abs().shr(s.to_u64()).to_u64_checked() ?? 0xFF_FFFF_FFFFu64) + 1
+    rad_norm(top, e + s)
+}
+
+priv fn Rad.is_zero(r: Rad) -> bool { r.m == 0 }
+
+priv fn Rad.plus(a0: Rad, b0: Rad) -> Rad {
+    if a0.is_zero() { return b0 }
+    if b0.is_zero() { return a0 }
+    let a = if a0.e >= b0.e { a0 } else { b0 }
+    let b = if a0.e >= b0.e { b0 } else { a0 }
+    let d = a.e - b.e
+    if d <= 31 { return rad_norm((a.m << d.to_u64()) + b.m, b.e) }
+    // b < 2^(b.e + 32) = 2^(a.e − k), k = d − 32 ≥ 0.
+    let k = d - 32
+    if k >= 31 { return rad_norm((a.m << 31) + 1, a.e - 31) }
+    rad_norm((a.m << k.to_u64()) + 1, a.e - k)
+}
+
+priv fn Rad.times(a: Rad, b: Rad) -> Rad { rad_norm(a.m * b.m, a.e + b.e) }
+
+priv fn Rad.shl(r: Rad, n: i64) -> Rad { Rad { m: r.m, e: r.e + n } }
+
+/// The smallest k with r ≤ 2^k.
+priv fn Rad.exponent(r: Rad) -> i64 {
+    if r.m <= 1 { return r.e }
+    r.e + 64 - (r.m - 1).leading_zeros().to_i64()
+}
+
+/// ⌈r / 2^s⌉ as an integer.
+priv fn Rad.ceil_at(r: Rad, s: i64) -> std.bigint.BigInt {
+    let m = bigu(r.m)
+    let k = r.e - s
+    if k >= 0 { return m.shl(k.to_u64()) }
+    let kk = k.unsigned_abs()
+    let qt = m.shr(kk)
+    if qt.shl(kk) == m { qt } else { qt.add(bigu(1)) }
+}
+
+// ---- balls ----
+
+/// A value in [m·2^e − r, m·2^e + r]. `known == false` means the bound is unknown (for example
+/// the ball for 1/x when x's ball still contains 0); a wider precision is then needed.
+pub struct Ball {
+    pub m: std.bigint.BigInt
+    pub e: i64
+    pub r: Rad
+    pub known: bool
+}
+
+priv fn ball_unknown() -> Ball { Ball { m: std.bigint.BigInt.zero(), e: 0, r: rad_zero(), known: false } }
+
+/// m·2^e rounded to `w` significant bits, with `r` plus the rounding error.
+priv fn ball_rounded(move m: std.bigint.BigInt, e: i64, r: Rad, w: u64) -> Ball {
+    let b = bits(m)
+    let wl = w.to_i64()
+    if b <= wl { return Ball { m, e, r, known: true } }
+    let s = b - wl
+    Ball { m: shift(m, 0 - s), e: e + s, r: r.plus(rad_pow2(e + s - 1)), known: true }
+}
+
+/// An upper bound on |x|.
+priv fn Ball.upper(x: Ball) -> Rad { rad_of(x.m, x.e).plus(x.r) }
+
+/// (L, k) with 0 < L·2^e ≤ |x|, and 2^k ≤ |x|: a lower bound, if the ball excludes 0.
+priv fn Ball.lower(x: Ball) -> Option<(std.bigint.BigInt, i64)> {
+    if !x.known { return .None }
+    let rr = x.r.ceil_at(x.e)
+    let l = x.m.abs().sub(rr)
+    if !l.is_pos() { return .None }
+    let k = bits(l) - 1 + x.e
+    .Some((l, k))
+}
+
+// ---- evaluation ----
+
+/// The kernel precision for a result near 2^`magnitude` with `w` significant bits, at least as
+/// fine as the input's scale `e`.
+priv fn kernel_scale(w: u64, magnitude: i64, e: i64) -> u64 fails { NumError } {
+    let scale = imax(imax(w.to_i64() - magnitude, 0 - e), 0) + 8
+    if scale > MAX_STEP_BITS + 64 { fail too_complex(.Precision) }
+    scale.to_u64()
+}
+
+/// m·2^e as an f64: 0 below its range, infinite above it.
+priv fn ball_f64(m: std.bigint.BigInt, e: i64) -> f64 {
+    let (top, s) = top_f64(m)
+    let ee = imin(imax(e + s, -2000), 2000)
+    if ee > 1100 { return if m.is_neg() { -1.0e308 * 10.0 } else { 1.0e308 * 10.0 } }
+    if ee < -1100 { return 0.0 }
+    top * ee.to_f64().exp2()
+}
+
+@derive(Copy, Eq)
+priv enum Kernel { KExp, KLn, KSin, KCos, KAtan }
+
+priv fn run_kernel(mut c: Consts, k: Kernel, x: std.bigint.BigInt, scale: u64) -> std.bigint.BigInt {
+    match k {
+        .KExp => fixed_exp(mut c, x, scale)
+        .KLn => fixed_ln(mut c, x, scale)
+        .KSin => fixed_sin_cos(mut c, x, scale).0
+        .KCos => fixed_sin_cos(mut c, x, scale).1
+        .KAtan => fixed_atan(mut c, x, scale)
+    }
+}
+
+/// The input of a kernel at kernel scale `scale`, and the radius with its rounding error.
+priv fn kernel_input(x: Ball, scale: u64) -> (std.bigint.BigInt, Rad) {
+    let s = scale.to_i64()
+    let input = shift(x.m, x.e + s)
+    let input_error = if x.e + s >= 0 { rad_zero() } else { rad_pow2(0 - s - 1) }
+    (input, x.r.plus(input_error))
+}
+
+/// The ball of a kernel's result, from the result and a bound `lip` on |f'| over the ball.
+priv fn kernel_ball(move result: std.bigint.BigInt, r: Rad, lip: Rad, scale: u64, w: u64) -> Ball {
+    let s = scale.to_i64()
+    let radius = r.times(lip).plus(rad_norm(KERNEL_ULPS, 0 - s))
+    ball_rounded(move result, 0 - s, radius, w)
+}
+
+/// An upper bound on 1/(L·2^e), for L > 0.
+priv fn recip_bound(l: std.bigint.BigInt, e: i64) -> Rad {
+    let s = imax(bits(l) - 32, 0)
+    // L ≥ t·2^s, so 1/L ≤ ⌈2^63/t⌉·2^(-63-s).
+    let t0 = l.shr(s.to_u64()).to_u64_checked() ?? 1
+    let t = if t0 == 0 { 1 } else { t0 }
+    let base: u64 = 0x8000_0000_0000_0000u64
+    let qt = base / t + (if base % t == 0 { 0 } else { 1 })
+    rad_norm(qt, -63 - s - e)
+}
+
+priv fn eval_node(node: RNode, balls: [Ball], w: u64, mut c: Consts) -> Ball fails { NumError } {
+    let wl = w.to_i64()
+    match node.op {
+        .Rat => {
+            let n = node.value.num()
+            let d = node.value.den()
+            if n.is_zero() { return Ball { m: std.bigint.BigInt.zero(), e: 0, r: rad_zero(), known: true } }
+            // q ≈ m·2^-k with about w bits
+            let k = wl + bits(d) - bits(n) + 2
+            let m = if k >= 0 { div_round(n.shl(k.to_u64()), d) } else { div_round(n, d.shl(k.unsigned_abs())) }
+            let exact = k >= 0 && m.mul(d) == shift(n, k)
+            let r = if exact { rad_zero() } else { rad_pow2(0 - k - 1) }
+            ball_rounded(move m, 0 - k, r, w)
+        }
+        .Pi => {
+            let s = w + 8
+            let m = fixed_pi(mut c, s)
+            ball_rounded(move m, 0 - s.to_i64(), rad_norm(KERNEL_ULPS, 0 - s.to_i64()), w)
+        }
+        .Add => {
+            let a = balls[node.a]
+            let b = balls[node.b]
+            if !a.known || !b.known { return ball_unknown() }
+            let r = a.r.plus(b.r)
+            // A part far below the other's last place only widens the radius.
+            let a_big = a.e >= b.e
+            let big_m = if a_big { a.m.clone() } else { b.m.clone() }
+            let big_e = if a_big { a.e } else { b.e }
+            let small_m = if a_big { b.m.clone() } else { a.m.clone() }
+            let small_e = if a_big { b.e } else { a.e }
+            let small_top = bits(small_m) + small_e
+            if !big_m.is_zero() && small_top < big_e - 2 {
+                let r2 = r.plus(rad_of(small_m, small_e))
+                return ball_rounded(move big_m, big_e, r2, w)
+            }
+            let e = imin(a.e, b.e)
+            let m = shift(a.m, a.e - e).add(shift(b.m, b.e - e))
+            ball_rounded(move m, e, r, w)
+        }
+        .Neg => {
+            let a = balls[node.a]
+            Ball { m: a.m.neg(), e: a.e, r: a.r, known: a.known }
+        }
+        .Abs => {
+            // ||x| − |m|| ≤ |x − m|, so the radius carries over.
+            let a = balls[node.a]
+            Ball { m: a.m.abs(), e: a.e, r: a.r, known: a.known }
+        }
+        .Shift => {
+            let a = balls[node.a]
+            Ball { m: a.m.clone(), e: a.e + node.n, r: a.r.shl(node.n), known: a.known }
+        }
+        .Mul => {
+            let a = balls[node.a]
+            let b = balls[node.b]
+            if !a.known || !b.known { return ball_unknown() }
+            // |xy − mamb| ≤ |ma|·rb + |mb|·ra + ra·rb
+            let r = rad_of(a.m, a.e).times(b.r).plus(rad_of(b.m, b.e).times(a.r)).plus(a.r.times(b.r))
+            ball_rounded(a.m.mul(b.m), a.e + b.e, r, w)
+        }
+        .Inv => {
+            let a = balls[node.a]
+            let .Some(low) = a.lower() else { return ball_unknown() }
+            let k = low.1
+            // 1/(m·2^e) = 2^(-e)/m, with about w bits: scale 2^(-e - bits(m) - w)
+            let er = 0 - a.e - bits(a.m) - wl
+            let sh = 0 - a.e - er
+            let num = bigu(1).shl(if sh > 0 { sh.to_u64() } else { 0 })
+            let signed = if a.m.is_neg() { num.neg() } else { num }
+            let m = div_round(signed, a.m.abs())
+            // |1/x − 1/mid| ≤ r / (|x|·|mid|) ≤ r·2^(-2k)
+            let radius = a.r.shl(-2 * k).plus(rad_pow2(er - 1))
+            ball_rounded(move m, er, radius, w)
+        }
+        .Sqrt => {
+            let a = balls[node.a]
+            if !a.known { return ball_unknown() }
+            if a.lower() is .Some(low) {
+                if a.m.is_pos() {
+                    let k = low.1
+                    // Make the exponent even and the mantissa at least 2w + 2 bits.
+                    let need = imax(2 * wl + 2 - bits(a.m), 0)
+                    let t = need + imod_floor(a.e - need, 2)
+                    let m = a.m.shl(t.to_u64())
+                    let e = idiv_floor(a.e - t, 2)
+                    let root = isqrt(m)
+                    // √ has slope 1/(2√x) ≤ 2^(-1 - ⌊k/2⌋)
+                    let lip = -1 - idiv_floor(k, 2)
+                    let radius = a.r.shl(lip).plus(rad_pow2(e))
+                    return ball_rounded(move root, e, radius, w)
+                }
+            }
+            // The ball touches 0 (x ≥ 0 is known): √x is in [0, √upper].
+            let up = a.upper()
+            let half = idiv_floor(up.exponent() + 1, 2)
+            Ball { m: std.bigint.BigInt.zero(), e: 0, r: rad_pow2(half), known: true }
+        }
+        .Exp => {
+            let a = balls[node.a]
+            if !a.known { return ball_unknown() }
+            // exp x = 2^k·exp(x − k ln 2): the kernel only sees a small argument, and the
+            // result's size goes into the exponent.
+            let mid = ball_f64(a.m, a.e)
+            let fifty: f64 = 50.0
+            let limit = fifty.exp2()
+            if mid.is_nan() || mid >= limit || mid <= 0.0 - limit { fail too_complex(.Precision) }
+            let k = (mid * 1.4426950408889634).round().to_i64()
+            let reduced = if k == 0 {
+                Ball { m: a.m.clone(), e: a.e, r: a.r, known: true }
+            } else {
+                let k_bits = 64 - k.unsigned_abs().leading_zeros().to_i64()
+                let s = wl + k_bits + 16
+                let l = fixed_ln2(mut c, s.to_u64())
+                // k ln 2 ≈ k·l·2^-s, with error at most |k|·ulps·2^-s
+                let e = imin(a.e, 0 - s)
+                let m = shift(a.m, a.e - e).sub(shift(big(k).mul(l), 0 - s - e))
+                let error = rad_norm(k.unsigned_abs() * KERNEL_ULPS, 0 - s)
+                ball_rounded(move m, e, a.r.plus(error), w + 8)
+            }
+            let scale = kernel_scale(w, 1, reduced.e)?
+            let (input, r) = kernel_input(reduced, scale)
+            let result = fixed_exp(mut c, input, scale)
+            // exp' = exp ≤ exp(mid)·exp(r), with exp(mid) ≤ (|m| + ulps)·2^-s and
+            // exp(r) ≤ 1 + 2r for r ≤ 1.
+            let at_mid = rad_of(result.abs().add(bigu(KERNEL_ULPS)), 0 - scale.to_i64())
+            let lip = if r.exponent() <= 0 {
+                at_mid.times(rad_pow2(0).plus(r.shl(1)))
+            } else {
+                // A wide ball: exp(r) < 2^(2r).
+                let wide0 = r.ceil_at(0).to_i64_checked() ?? MAX_STEP_BITS
+                let wide = imin(if wide0 > MAX_STEP_BITS { MAX_STEP_BITS } else { wide0 * 2 }, MAX_STEP_BITS)
+                at_mid.shl(wide)
+            }
+            let b = kernel_ball(move result, r, lip, scale, w)
+            Ball { m: b.m.clone(), e: b.e + k, r: b.r.shl(k), known: true }
+        }
+        .Ln => {
+            let a = balls[node.a]
+            let .Some(low) = a.lower() else { return ball_unknown() }
+            let scale = kernel_scale(w, 0, a.e)?
+            // ln' = 1/x ≤ 1/lower
+            let lip = recip_bound(low.0, a.e)
+            let (input, r) = kernel_input(a, scale)
+            let result = fixed_ln(mut c, input, scale)
+            kernel_ball(move result, r, lip, scale, w)
+        }
+        .Sin | .Cos | .Atan => {
+            let a = balls[node.a]
+            if !a.known { return ball_unknown() }
+            // For sin and atan the result can be as small as the input.
+            let magnitude = imin(bits(a.m) + a.e, 0)
+            let scale = kernel_scale(w, magnitude, a.e)?
+            let kernel: Kernel = match node.op {
+                .Sin => .KSin
+                .Cos => .KCos
+                _ => .KAtan
+            }
+            let (input, r) = kernel_input(a, scale)
+            let result = run_kernel(mut c, kernel, input, scale)
+            kernel_ball(move result, r, rad_pow2(0), scale, w)
+        }
+    }
+}
+
+/// The ball of `x` at working precision `w`, evaluating its graph bottom-up.
+priv fn root_ball(x: Real, w: u64, mut c: Consts) -> Ball fails { NumError } {
+    let balls: Vec<Ball> = []
+    for node in x.nodes {
+        let b = eval_node(node, balls.view_of(), w, mut c)?
+        balls.push(b)
+    }
+    let last = balls.len() - 1
+    let top = balls[last]
+    Ball { m: top.m.clone(), e: top.e, r: top.r, known: top.known }
+}
+
+/// An interval (m − R)·2^e ≤ x ≤ (m + R)·2^e from x's ball at working precision `w`, as
+/// (m − R, m + R, e); `.None` while the bound is unknown (a wider precision is needed).
+pub fn real_enclose(x: Real, w: u64, mut c: Consts) -> Option<(std.bigint.BigInt, std.bigint.BigInt, i64)> fails { NumError } {
+    if w > MAX_WORKING_BITS { fail too_complex(.Precision) }
+    let b = root_ball(x, w, mut c)?
+    if !b.known { return .None }
+    let r = b.r.ceil_at(b.e)
+    .Some((b.m.sub(r), b.m.add(r), b.e))
+}

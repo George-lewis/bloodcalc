@@ -1,0 +1,789 @@
+// Operations on numbers, by the exactness rules of spec §3.1.1, and the numeric builtins of
+// §4.1 and §4.2.2–§4.2.5.
+//
+// Each operation tries the exact rules first and builds a computed real only when none applies.
+// Domain checks on computed reals are decisions (§3.1.3).
+namespace bloodcalc
+
+/// A domain error that names the function and shows the argument.
+priv fn needs(function: str, what: str, got: Number, mut ctx: Ctx) -> NumError {
+    domain("$function needs $what, got ${brief(got, mut ctx)}")
+}
+
+/// A domain error for a real argument outside a function's real domain, where `complex on`
+/// would give a complex result (spec §3.10.3).
+priv fn not_real(function: str, what: str, got: Number, mut ctx: Ctx) -> NumError {
+    num_error(.NotReal, "$function needs $what, got ${brief(got, mut ctx)}")
+}
+
+/// The error for dividing by a value decided to be 0.
+priv fn division_by_zero(c: Comparison, ctx: Ctx) -> NumError {
+    let e = domain("division by zero")
+    if c.marked { e.note = .Some("the divisor agrees with 0 to ${ctx.compare_digits} digits") }
+    e
+}
+
+priv fn from_real(move x: Real, marked: bool) -> Number { num_real(x).marked_if(marked) }
+
+/// The error for a complex value given to a function that needs a real one.
+pub fn Number.need_real(x: Number, name: str, mut ctx: Ctx) fails { NumError } {
+    if x.is_complex() { fail domain("$name needs a real argument, got ${brief(x, mut ctx)}") }
+}
+
+// ---- the exact trigonometric table (§3.1.1) ----
+
+/// An exact value in the trigonometric table: c·√n (n = 1 means the rational c).
+priv struct TableValue {
+    coefficient: rational.Rational
+    root: u64
+}
+
+/// sin(tπ) for t with a denominator of 1, 2, 3, 4 or 6; `.None` for other t.
+priv fn sin_pi(t0: rational.Rational) -> Option<TableValue> {
+    let d = t0.den()
+    if !(d == bigu(1) || d == bigu(2) || d == bigu(3) || d == bigu(4) || d == bigu(6)) { return .None }
+    // t mod 2, in [0, 2)
+    let two = q_int(2)
+    let t = t0.sub(q_div_exact(t0, two).floor().mul(two))
+    let sign = q_int(1)
+    if t >= q_int(1) {
+        sign = q_int(-1)
+        t = t.sub(q_int(1))
+    }
+    if t > q_half() { t = q_int(1).sub(t) }
+    // t is now in [0, 1/2]
+    let c = q_int(1)
+    let root: u64 = 1
+    if t.is_zero() {
+        c = q_int(0)
+    } else if t == q(1, 6) {
+        c = q_half()
+    } else if t == q(1, 4) {
+        c = q_half()
+        root = 2
+    } else if t == q(1, 3) {
+        c = q_half()
+        root = 3
+    }
+    .Some(TableValue { coefficient: sign.mul(c), root })
+}
+
+/// t with asin(v) = tπ, for v in the table.
+priv fn asin_pi(v: TableValue) -> Option<rational.Rational> {
+    let negative = v.coefficient.is_neg()
+    let c = v.coefficient.abs()
+    let t = if v.root == 1 && c.is_zero() {
+        q_int(0)
+    } else if v.root == 1 && c == q_half() {
+        q(1, 6)
+    } else if v.root == 1 && c.is_one() {
+        q_half()
+    } else if v.root == 2 && c == q_half() {
+        q(1, 4)
+    } else if v.root == 3 && c == q_half() {
+        q(1, 3)
+    } else {
+        return .None
+    }
+    .Some(if negative { t.neg() } else { t })
+}
+
+/// t with atan(v) = tπ, for v in the table.
+priv fn atan_pi(v: TableValue) -> Option<rational.Rational> {
+    let negative = v.coefficient.is_neg()
+    let c = v.coefficient.abs()
+    let t = if v.root == 1 && c.is_zero() {
+        q_int(0)
+    } else if v.root == 3 && c == q(1, 3) {
+        q(1, 6)
+    } else if v.root == 1 && c.is_one() {
+        q(1, 4)
+    } else if v.root == 3 && c.is_one() {
+        q(1, 3)
+    } else {
+        return .None
+    }
+    .Some(if negative { t.neg() } else { t })
+}
+
+priv fn Number.table_value(x: Number) -> Option<TableValue> {
+    match x.value {
+        .Rat(c) => .Some(TableValue { coefficient: c.clone(), root: 1 })
+        .Form { c, k } => {
+            if k is .Sqrt(n) {
+                if n == bigu(2) || n == bigu(3) {
+                    return .Some(TableValue { coefficient: c.clone(), root: n.to_u64_checked() ?? 0 })
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn from_table(v: TableValue) -> Number {
+    if v.root == 1 { num_rational(v.coefficient) } else { num_form(v.coefficient, .Sqrt(bigu(v.root))) }
+}
+
+/// t if this is tπ (or 0, with t = 0).
+priv fn Number.pi_multiple(x: Number) -> Option<rational.Rational> {
+    match x.value {
+        .Rat(r) => if r.is_zero() { .Some(rational.Rational.zero()) } else { .None }
+        .Form { c, k } => if k == .Pi { .Some(c.clone()) } else { .None }
+        _ => .None
+    }
+}
+
+// ---- arithmetic (§4.1) ----
+
+/// −x, failing at the work limits.
+pub fn Number.negate(x: Number) -> Number fails { NumError } {
+    match x.value {
+        .Rat(r) => Number { value: .Rat(r.neg()), marked: x.marked }
+        .Form { c, k } => Number { value: .Form { c: c.neg(), k: k.clone() }, marked: x.marked }
+        .RealV(r) => from_real(real_neg(r)?, x.marked)
+        .Complex(p) => {
+            let parts = p.view()
+            make_complex(parts.re.negate()?, parts.im.negate()?).marked_if(x.marked)
+        }
+    }
+}
+
+pub fn Number.add(a: Number, b: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if a.is_complex() || b.is_complex() { return c_add(a, b, mut ctx)? }
+    let mark = a.marked || b.marked
+    if a.value is .Rat(x) {
+        if b.value is .Rat(y) { return num_rational(q_add(mut ctx, x, y)?).marked_if(mark) }
+        if x.is_zero() { return b.clone().marked_if(mark) }
+    }
+    if b.value is .Rat(y) {
+        if y.is_zero() { return a.clone().marked_if(mark) }
+    }
+    if a.value is .Form { c: c1, k: k1 } {
+        if b.value is .Form { c: c2, k: k2 } {
+            if k1 == k2 { return num_form(q_add(mut ctx, c1, c2)?, k1.clone()).marked_if(mark) }
+        }
+    }
+    num_real(real_add(a.to_real(mut ctx)?, b.to_real(mut ctx)?)?).marked_if(mark)
+}
+
+pub fn Number.sub(a: Number, b: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    a.add(b.negate()?, mut ctx)?
+}
+
+pub fn Number.mul(a: Number, b: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if a.is_complex() || b.is_complex() { return c_mul(a, b, mut ctx)? }
+    let mark = a.marked || b.marked
+    if a.value is .Rat(x) {
+        if b.value is .Rat(y) { return num_rational(q_mul(mut ctx, x, y)?).marked_if(mark) }
+        if x.is_zero() { return num_zero().marked_if(mark) }
+        if b.value is .Form { c, k } { return num_form(q_mul(mut ctx, x, c)?, k.clone()).marked_if(mark) }
+        if x.is_one() { return b.clone().marked_if(mark) }
+    }
+    if b.value is .Rat(y) {
+        if y.is_zero() { return num_zero().marked_if(mark) }
+        if a.value is .Form { c, k } { return num_form(q_mul(mut ctx, y, c)?, k.clone()).marked_if(mark) }
+        if y.is_one() { return a.clone().marked_if(mark) }
+    }
+    if a.value is .Form { c: c1, k: k1 } {
+        if b.value is .Form { c: c2, k: k2 } {
+            if k1 is .Sqrt(n) {
+                if k2 is .Sqrt(m) {
+                    // √n·√m = g·√(n/g · m/g), g = gcd(n, m); n and m are square-free.
+                    let g = gcd(n, m)
+                    let rest = bdiv(n, g).mul(bdiv(m, g))
+                    let c = q_mul(mut ctx, q_mul(mut ctx, c1, c2)?, q_big(g))?
+                    if is_one(rest) { return num_rational(c).marked_if(mark) }
+                    return num_form(c, .Sqrt(rest)).marked_if(mark)
+                }
+            }
+            if k1 is .Exp(r1) {
+                if k2 is .Exp(r2) {
+                    return num_form(q_mul(mut ctx, c1, c2)?, .Exp(q_add(mut ctx, r1, r2)?)).marked_if(mark)
+                }
+            }
+        }
+    }
+    num_real(real_mul(a.to_real(mut ctx)?, b.to_real(mut ctx)?)?).marked_if(mark)
+}
+
+/// Checks that a divisor is not 0, and returns the mark of that decision.
+priv fn Number.check_divisor(x: Number, mut ctx: Ctx) -> bool fails { NumError } {
+    let c = decide_sign(x, mut ctx)?
+    if c.ordering == .Equal { fail division_by_zero(c, ctx) }
+    c.marked
+}
+
+/// 1/x, for x ≠ 0.
+priv fn Number.reciprocal(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let n = match x.value {
+        .Rat(a) => num_rational(q_div(mut ctx, q_int(1), a)?)
+        .Form { c, k } => match k {
+            // 1/(c√n) = √n/(c·n)
+            .Sqrt(m) => num_form(q_div(mut ctx, q_int(1), q_mul(mut ctx, c, q_big(m))?)?, .Sqrt(m.clone()))
+            .Exp(r) => num_form(q_div(mut ctx, q_int(1), c)?, .Exp(r.neg()))
+            _ => num_real(real_inv(x.to_real(mut ctx)?)?)
+        }
+        _ => num_real(real_inv(x.to_real(mut ctx)?)?)
+    }
+    n.marked_if(x.marked)
+}
+
+pub fn Number.div(a: Number, b: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    // A complex divisor is never 0: its imaginary part is not.
+    if b.is_complex() { return c_div(a, b, mut ctx)? }
+    let mark = b.check_divisor(mut ctx)?
+    if a.is_complex() { return c_div(a, b, mut ctx)?.marked_if(mark) }
+    let both = a.marked || b.marked
+    if b.value is .Rat(y) {
+        if a.value is .Rat(x) { return num_rational(q_div(mut ctx, x, y)?).marked_if(both || mark) }
+        if a.value is .Form { c, k } { return num_form(q_div(mut ctx, c, y)?, k.clone()).marked_if(both || mark) }
+    }
+    if a.value is .Form { c: c1, k: k1 } {
+        if b.value is .Form { c: c2, k: k2 } {
+            if k1 == k2 { return num_rational(q_div(mut ctx, c1, c2)?).marked_if(both || mark) }
+        }
+    }
+    a.mul(b.reciprocal(mut ctx)?, mut ctx)?.marked_if(mark)
+}
+
+/// The truncated remainder a − b·trunc(a/b), with the sign of a (§4.1).
+pub fn Number.rem(a: Number, b: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    a.need_real("%", mut ctx)?
+    b.need_real("%", mut ctx)?
+    let _ = b.check_divisor(mut ctx)?
+    if a.value is .Rat(x) {
+        if b.value is .Rat(y) {
+            let t = q_div(mut ctx, x, y)?.trunc()
+            let r = q_sub(mut ctx, x, q_mul(mut ctx, y, t)?)?
+            return num_rational(r).marked_if(a.marked || b.marked)
+        }
+    }
+    let t = a.div(b, mut ctx)?.trunc(mut ctx)?
+    a.sub(t.mul(b, mut ctx)?, mut ctx)?
+}
+
+// ---- powers (§4.1 ^, §4.2.2) ----
+
+pub fn Number.pow(x: Number, exponent: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if x.is_complex() || exponent.is_complex() { return c_pow(x, exponent, mut ctx)? }
+    let mark = x.marked || exponent.marked
+    let n = match exponent.value {
+        .Rat(e) => if e.is_int() { x.pow_int(e.num(), mut ctx)? } else { x.pow_fraction(e, mut ctx)? }
+        _ => x.pow_general(exponent, mut ctx)?
+    }
+    n.marked_if(mark)
+}
+
+pub fn Number.pow_int(x: Number, k: std.bigint.BigInt, mut ctx: Ctx) -> Number fails { NumError } {
+    if k.is_zero() { return num_one() }
+    if is_one(k) { return x.clone() }
+    match x.value {
+        .Rat(a) => {
+            let .Some(r) = q_pow(mut ctx, a, k)? else { fail domain("division by zero") }
+            return num_rational(r)
+        }
+        .Form { c, k: konst } => {
+            if konst is .Sqrt(m) {
+                // (c√m)^k = c^k · m^⌊k/2⌋ · √m^(k mod 2)
+                let ck = q_pow(mut ctx, c, k)? ?? rational.Rational.zero()
+                let half = div_floor(k, bigu(2))
+                let odd = mod_floor(k, bigu(2))
+                let mk = q_pow(mut ctx, q_big(m), half)? ?? rational.Rational.zero()
+                let coefficient = q_mul(mut ctx, ck, mk)?
+                if odd.is_zero() { return num_rational(coefficient) }
+                return num_form(coefficient, .Sqrt(m.clone()))
+            }
+            if konst is .Exp(r) {
+                let ck = q_pow(mut ctx, c, k)? ?? rational.Rational.zero()
+                return num_form(ck, .Exp(q_mul(mut ctx, r, q_big(k))?))
+            }
+        }
+        _ => {}
+    }
+    if k.is_neg() { let _ = x.check_divisor(mut ctx)? }
+    let base = x.to_real(mut ctx)?
+    let magnitude = k.abs().to_u64_checked() ?? { fail too_complex_precision() }
+    if magnitude >= 0x4000_0000_0000_0000u64 { fail too_complex_precision() }
+    // Binary exponentiation: O(log k) nodes.
+    let e = magnitude
+    let result: Option<Real> = .None
+    while e > 0 {
+        if e & 1 == 1 {
+            result = match result {
+                .None => .Some(base.clone())
+                .Some(r) => .Some(real_mul(r, base)?)
+            }
+        }
+        e = e >> 1
+        if e > 0 { base = real_mul(base, base)? }
+    }
+    let total = result ?? real_integer(1)
+    num_real(if k.is_neg() { real_inv(total)? } else { total })
+}
+
+pub fn too_complex_precision() -> NumError {
+    num_error(.TooComplexKind, "this value is too complex to compute (it needs more than $MAX_STEP_BITS bits of precision)")
+}
+
+/// x^(p/q) for a non-integer p/q.
+priv fn Number.pow_fraction(x: Number, e: rational.Rational, mut ctx: Ctx) -> Number fails { NumError } {
+    let s = decide_sign(x, mut ctx)?
+    match s.ordering {
+        .Less => {
+            if ctx.complex_mode() { return c_pow(x, num_rational(e), mut ctx)?.marked_if(s.marked) }
+            fail not_real("^", "a non-negative base for a non-integer exponent", x, mut ctx)
+        }
+        .Equal => {
+            if e.is_pos() { return num_zero().marked_if(s.marked) }
+            fail division_by_zero(s, ctx)
+        }
+        .Greater => {}
+    }
+    let n = match x.value {
+        .Rat(a) => pow_rational(mut ctx, a, e)?
+        .Form { c, k } => {
+            if k is .Exp(r) {
+                if exact_power(mut ctx, c, e)? is .Some(ce) {
+                    num_form(ce, .Exp(q_mul(mut ctx, r, e)?))
+                } else {
+                    x.pow_real(num_rational(e), mut ctx)?
+                }
+            } else {
+                x.pow_real(num_rational(e), mut ctx)?
+            }
+        }
+        _ => x.pow_real(num_rational(e), mut ctx)?
+    }
+    n.marked_if(s.marked)
+}
+
+/// x^y = exp(y·ln x) for x > 0, by the exact rules of `ln`, `×` and `exp`.
+priv fn Number.pow_real(x: Number, y: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    x.ln(mut ctx)?.mul(y, mut ctx)?.exp(mut ctx)?
+}
+
+/// x^y for a form or computed real y.
+priv fn Number.pow_general(x: Number, y: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let s = decide_sign(x, mut ctx)?
+    match s.ordering {
+        .Greater => x.pow_real(y, mut ctx)?.marked_if(s.marked)
+        .Equal => {
+            let t = decide_sign(y, mut ctx)?
+            let mark = s.marked || t.marked
+            match t.ordering {
+                .Greater => num_zero().marked_if(mark)
+                .Equal => num_one().marked_if(mark)
+                .Less => fail division_by_zero(s, ctx)
+            }
+        }
+        .Less => {
+            if decide_integer(y, mut ctx)? is .Some(found) {
+                return x.pow_int(found.0, mut ctx)?.marked_if(s.marked || found.1)
+            }
+            if ctx.complex_mode() { return c_pow(x, y, mut ctx)?.marked_if(s.marked) }
+            fail not_real("^", "a non-negative base for a non-integer exponent", x, mut ctx)
+        }
+    }
+}
+
+pub fn Number.sqrt(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if x.is_complex() { return c_sqrt(x, mut ctx)? }
+    let s = decide_sign(x, mut ctx)?
+    match s.ordering {
+        .Less => {
+            if ctx.complex_mode() { return c_sqrt(x, mut ctx)? }
+            fail not_real("sqrt", "a non-negative argument", x, mut ctx)
+        }
+        .Equal => return num_zero().marked_if(x.marked || s.marked)
+        .Greater => {}
+    }
+    let n = match x.value {
+        .Rat(a) => sqrt_rational(mut ctx, a)?
+        .Form { c, k } => {
+            let done: Option<Number> = .None
+            if k is .Exp(r) {
+                if exact_power(mut ctx, c, q_half())? is .Some(root) {
+                    done = .Some(num_form(root, .Exp(q_div_exact(r, q_int(2)))))
+                }
+            }
+            done ?? num_real(real_sqrt(x.to_real(mut ctx)?)?)
+        }
+        _ => num_real(real_sqrt(x.to_real(mut ctx)?)?)
+    }
+    n.marked_if(x.marked || s.marked)
+}
+
+pub fn Number.cbrt(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    x.need_real("cbrt", mut ctx)?
+    let s = decide_sign(x, mut ctx)?
+    let mark = x.marked || s.marked
+    match s.ordering {
+        .Equal => return num_zero().marked_if(mark)
+        .Less => return x.negate()?.cbrt(mut ctx)?.negate()?.marked_if(mark)
+        .Greater => {}
+    }
+    let third = q(1, 3)
+    let n = match x.value {
+        .Rat(a) => {
+            if exact_power(mut ctx, a, third)? is .Some(r) { num_rational(r) } else { num_real(real_power(real_rational(a.clone()), third)?) }
+        }
+        .Form { c, k } => {
+            let done: Option<Number> = .None
+            if k is .Exp(r) {
+                if exact_power(mut ctx, c, third)? is .Some(root) { done = .Some(num_form(root, .Exp(r.mul(third)))) }
+            }
+            done ?? num_real(real_power(x.to_real(mut ctx)?, third)?)
+        }
+        _ => num_real(real_power(x.to_real(mut ctx)?, third)?)
+    }
+    n.marked_if(mark)
+}
+
+pub fn Number.hypot(a: Number, b: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    a.need_real("hypot", mut ctx)?
+    b.need_real("hypot", mut ctx)?
+    let a2 = a.mul(a, mut ctx)?
+    let b2 = b.mul(b, mut ctx)?
+    a2.add(b2, mut ctx)?.sqrt(mut ctx)?
+}
+
+// ---- exponentials and logarithms (§4.2.2) ----
+
+pub fn Number.exp(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if x.is_complex() { return c_exp(x, mut ctx)? }
+    let n = match x.value {
+        .Rat(r) => num_form(q_int(1), .Exp(r.clone()))
+        // exp(c·ln n) = n^c
+        .Form { c, k } => if k is .Ln(m) { pow_rational(mut ctx, q_big(m), c)? } else { num_real(real_exp(x.to_real(mut ctx)?)?) }
+        _ => num_real(real_exp(x.to_real(mut ctx)?)?)
+    }
+    n.marked_if(x.marked)
+}
+
+pub fn Number.ln(x: Number, mut ctx: Ctx) -> Number fails { NumError } { x.logarithm("ln", mut ctx)? }
+
+priv fn Number.logarithm(x: Number, name: str, mut ctx: Ctx) -> Number fails { NumError } {
+    if x.is_complex() { return c_ln(x, mut ctx)? }
+    let s = decide_sign(x, mut ctx)?
+    match s.ordering {
+        .Less => {
+            if ctx.complex_mode() { return c_ln(x, mut ctx)?.marked_if(s.marked) }
+            fail not_real(name, "a positive argument", x, mut ctx)
+        }
+        .Equal => fail needs(name, "a positive argument", x, mut ctx)
+        .Greater => {}
+    }
+    let mark = x.marked || s.marked
+    let n = match x.value {
+        .Rat(r) => ln_rational(r)?
+        .Form { c, k } => match k {
+            // ln(c·e^r) = ln c + r
+            .Exp(r) => num_rational(c.clone()).ln(mut ctx)?.add(num_rational(r.clone()), mut ctx)?
+            // ln(c√n) = ln(c²n)/2
+            .Sqrt(m) => {
+                let square = q_mul(mut ctx, q_mul(mut ctx, c, c)?, q_big(m))?
+                num_rational(square).ln(mut ctx)?.mul(num_rational(q_half()), mut ctx)?
+            }
+            _ => num_real(real_ln(x.to_real(mut ctx)?)?)
+        }
+        _ => num_real(real_ln(x.to_real(mut ctx)?)?)
+    }
+    n.marked_if(mark)
+}
+
+/// The base-10 logarithm: exact for powers of 10.
+pub fn Number.log10(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    x.logarithm("log", mut ctx)?.div(num_form(q_int(1), .Ln(bigu(10))), mut ctx)?
+}
+
+/// The base-2 logarithm: exact for powers of 2.
+pub fn Number.log2(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    x.logarithm("log2", mut ctx)?.div(num_form(q_int(1), .Ln(bigu(2))), mut ctx)?
+}
+
+// ---- trigonometry (§4.2.3) ----
+
+pub fn Number.sin(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if x.is_complex() { return c_sin(x, mut ctx)? }
+    if x.pi_multiple() is .Some(t) {
+        if sin_pi(t) is .Some(v) { return from_table(v).marked_if(x.marked) }
+    }
+    from_real(real_sin(x.to_real(mut ctx)?)?, x.marked)
+}
+
+pub fn Number.cos(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if x.is_complex() { return c_cos(x, mut ctx)? }
+    if x.pi_multiple() is .Some(t) {
+        if sin_pi(t.add(q_half())) is .Some(v) { return from_table(v).marked_if(x.marked) }
+    }
+    from_real(real_cos(x.to_real(mut ctx)?)?, x.marked)
+}
+
+pub fn Number.tan(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if x.is_complex() { return c_sin(x, mut ctx)?.div(c_cos(x, mut ctx)?, mut ctx)? }
+    let undefined = "tan is undefined at odd multiples of π/2"
+    if x.pi_multiple() is .Some(t) {
+        if sin_pi(t) is .Some(s) {
+            if sin_pi(t.add(q_half())) is .Some(c) {
+                if c.coefficient.is_zero() { fail domain(undefined) }
+                return from_table(s).div(from_table(c), mut ctx)?.marked_if(x.marked)
+            }
+        }
+    }
+    let r = x.to_real(mut ctx)?
+    let cos = from_real(real_cos(r)?, x.marked)
+    let c = decide_sign(cos, mut ctx)?
+    if c.ordering == .Equal {
+        let e = domain(undefined)
+        e.note = .Some("the cosine agrees with 0 to ${ctx.compare_digits} digits")
+        fail e
+    }
+    let sin = from_real(real_sin(r)?, x.marked)
+    sin.div(cos, mut ctx)?.marked_if(c.marked)
+}
+
+pub fn Number.asin(x: Number, mut ctx: Ctx) -> Number fails { NumError } { x.arcsine("asin", mut ctx)? }
+
+pub fn Number.acos(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let half_pi = num_form(q_half(), .Pi)
+    half_pi.sub(x.arcsine("acos", mut ctx)?, mut ctx)?
+}
+
+priv fn Number.arcsine(x: Number, name: str, mut ctx: Ctx) -> Number fails { NumError } {
+    if x.is_complex() { return c_asin(x, mut ctx)? }
+    if x.table_value() is .Some(v) {
+        if asin_pi(v) is .Some(t) { return num_form(t, .Pi).marked_if(x.marked) }
+    }
+    let upper = decide_compare(x, num_one(), mut ctx)?
+    let lower = decide_compare(x, num_int(-1), mut ctx)?
+    if upper.ordering == .Greater || lower.ordering == .Less {
+        if ctx.complex_mode() { return c_asin(x, mut ctx)? }
+        fail not_real(name, "an argument in [-1, 1]", x, mut ctx)
+    }
+    let mark = x.marked || upper.marked || lower.marked
+    if upper.ordering == .Equal { return num_form(q_half(), .Pi).marked_if(mark) }
+    if lower.ordering == .Equal { return num_form(q(-1, 2), .Pi).marked_if(mark) }
+    // asin x = atan(x / √(1 − x²)), |x| < 1
+    let r = x.to_real(mut ctx)?
+    let rest = real_sub(real_integer(1), real_mul(r, r)?)?
+    let ratio = real_mul(r, real_inv(real_sqrt(rest)?)?)?
+    from_real(real_atan(ratio)?, mark)
+}
+
+pub fn Number.atan(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if x.is_complex() { return c_atan(x, mut ctx)? }
+    if x.table_value() is .Some(v) {
+        if atan_pi(v) is .Some(t) { return num_form(t, .Pi).marked_if(x.marked) }
+    }
+    from_real(real_atan(x.to_real(mut ctx)?)?, x.marked)
+}
+
+/// The angle of the point (x, y), in (−π, π] (§4.2.3).
+pub fn num_atan2(y: Number, x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    y.need_real("atan2", mut ctx)?
+    x.need_real("atan2", mut ctx)?
+    let sx = decide_sign(x, mut ctx)?
+    let sy = decide_sign(y, mut ctx)?
+    let mark = sx.marked || sy.marked || x.marked || y.marked
+    let n = match sx.ordering {
+        .Equal => match sy.ordering {
+            .Equal => fail domain("atan2 needs a point other than (0, 0)")
+            .Greater => num_form(q_half(), .Pi)
+            .Less => num_form(q(-1, 2), .Pi)
+        }
+        .Greater => y.div(x, mut ctx)?.atan(mut ctx)?
+        .Less => match sy.ordering {
+            .Less => y.div(x, mut ctx)?.atan(mut ctx)?.sub(num_pi(), mut ctx)?
+            .Equal => num_pi()
+            .Greater => y.div(x, mut ctx)?.atan(mut ctx)?.add(num_pi(), mut ctx)?
+        }
+    }
+    n.marked_if(mark)
+}
+
+pub fn Number.sinh(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if x.is_complex() { return c_sinh(x, mut ctx)? }
+    let a = x.exp(mut ctx)?
+    let b = x.negate()?.exp(mut ctx)?
+    a.sub(b, mut ctx)?.mul(num_rational(q_half()), mut ctx)?
+}
+
+pub fn Number.cosh(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if x.is_complex() { return c_cosh(x, mut ctx)? }
+    let a = x.exp(mut ctx)?
+    let b = x.negate()?.exp(mut ctx)?
+    a.add(b, mut ctx)?.mul(num_rational(q_half()), mut ctx)?
+}
+
+pub fn Number.tanh(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    if x.is_complex() { return c_sinh(x, mut ctx)?.div(c_cosh(x, mut ctx)?, mut ctx)? }
+    let a = x.exp(mut ctx)?
+    let b = x.negate()?.exp(mut ctx)?
+    a.sub(b, mut ctx)?.div(a.add(b, mut ctx)?, mut ctx)?
+}
+
+// ---- rounding and sign (§4.2.4) ----
+
+pub fn Number.abs(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    let n = match x.value {
+        .Rat(r) => num_rational(r.abs())
+        .Form { c, k } => num_form(c.abs(), k.clone())
+        .RealV(r) => num_real(real_abs(r)?)
+        // |a + bi| = √(a² + b²)
+        .Complex(_) => return x.magnitude(mut ctx)?
+    }
+    n.marked_if(x.marked)
+}
+
+pub fn Number.floor(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    x.need_real("floor", mut ctx)?
+    let (n, mark) = decide_floor(x, mut ctx)?
+    num_big(n).marked_if(x.marked || mark)
+}
+
+pub fn Number.ceil(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    x.need_real("ceil", mut ctx)?
+    x.negate()?.floor(mut ctx)?.negate()?
+}
+
+pub fn Number.trunc(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    x.need_real("trunc", mut ctx)?
+    let f = x.floor(mut ctx)?
+    if f.value is .Rat(r) {
+        if r.is_neg() { return x.ceil(mut ctx)? }
+    }
+    f
+}
+
+/// Round to nearest, ties away from zero (§4.2.4).
+pub fn Number.round(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    x.need_real("round", mut ctx)?
+    let s = decide_sign(x, mut ctx)?
+    let half = num_rational(q_half())
+    let n = match s.ordering {
+        .Equal => num_zero()
+        .Greater => x.add(half, mut ctx)?.floor(mut ctx)?
+        .Less => x.negate()?.add(half, mut ctx)?.floor(mut ctx)?.negate()?
+    }
+    n.marked_if(x.marked || s.marked)
+}
+
+pub fn Number.signum(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    x.need_real("sign", mut ctx)?
+    let s = decide_sign(x, mut ctx)?
+    let n = match s.ordering {
+        .Less => -1
+        .Equal => 0
+        .Greater => 1
+    }
+    num_int(n).marked_if(x.marked || s.marked)
+}
+
+// ---- combinatorics and extremes (§4.2.5) ----
+
+pub fn Number.factorial(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
+    x.need_real("factorial", mut ctx)?
+    let .Some(found) = decide_integer(x, mut ctx)? else { fail needs("factorial", "a non-negative integer", x, mut ctx) }
+    if found.0.is_neg() { fail needs("factorial", "a non-negative integer", x, mut ctx) }
+    num_big(big_factorial(mut ctx, found.0)?).marked_if(x.marked || found.1)
+}
+
+/// The largest (or, with `.Less`, the smallest) of the values.
+pub fn num_extreme(values: Vec<Number>, want: Ordering, mut ctx: Ctx) -> Number fails { NumError } {
+    if values.is_empty() { fail domain("max needs at least one argument") }
+    let name = if want == .Greater { "max" } else { "min" }
+    for v in values { v.need_real(name, mut ctx)? }
+    let best = values[0].clone()
+    let mark = best.marked
+    for i in 1..values.len() {
+        let v = values[i]
+        let c = decide_compare(v, best, mut ctx)?
+        mark = mark || v.marked || c.marked
+        if c.ordering == want { best = v.clone() }
+    }
+    best.marked_if(mark)
+}
+
+// ---- comparisons (§4.1) ----
+
+/// a op b as 0 or 1: true when the ordering is one of `accept`.
+pub fn num_compare(a: Number, b: Number, accept: [Ordering], mut ctx: Ctx) -> Number fails { NumError } {
+    if a.is_complex() || b.is_complex() { return c_compare(a, b, accept, mut ctx)? }
+    let c = decide_compare(a, b, mut ctx)?
+    let truth = false
+    for o in accept {
+        if o == c.ordering { truth = true }
+    }
+    num_int(if truth { 1 } else { 0 }).marked_if(a.marked || b.marked || c.marked)
+}
+
+/// Whether the value is true (non-zero), and whether that was decided approximately.
+pub fn Number.truth(x: Number, mut ctx: Ctx) -> (bool, bool) fails { NumError } {
+    x.need_real("a condition", mut ctx)?
+    let s = decide_sign(x, mut ctx)?
+    (s.ordering != .Equal, x.marked || s.marked)
+}
+
+/// c^e if it is rational (c > 0, or c < 0 with an odd root).
+priv fn exact_power(mut ctx: Ctx, c: rational.Rational, e: rational.Rational) -> Option<rational.Rational> fails { NumError } {
+    if c.is_neg() {
+        // Only odd roots of negatives are real; the callers pass c > 0 except for cbrt.
+        if is_even(e.den()) { return .None }
+        let .Some(r) = exact_power(mut ctx, c.neg(), e)? else { return .None }
+        return .Some(if is_even(e.num()) { r } else { r.neg() })
+    }
+    let d = e.den().to_u64_checked() ?? 0
+    if d == 0 { return .None }
+    let .Some(n) = exact_root(c.num(), d) else { return .None }
+    let .Some(m) = exact_root(c.den(), d) else { return .None }
+    q_pow(mut ctx, q_new(n, m), e.num())?
+}
+
+/// a^e for a rational a > 0 and a rational e: rational, a form if e's denominator is 2,
+/// otherwise a computed real (§3.1.1).
+priv fn pow_rational(mut ctx: Ctx, a: rational.Rational, e: rational.Rational) -> Number fails { NumError } {
+    if e.is_int() {
+        let .Some(r) = q_pow(mut ctx, a, e.num())? else { fail domain("division by zero") }
+        return num_rational(r)
+    }
+    if exact_power(mut ctx, a, e)? is .Some(r) { return num_rational(r) }
+    if e.den() == bigu(2) {
+        let .Some(ap) = q_pow(mut ctx, a, e.num())? else { fail domain("division by zero") }
+        return sqrt_rational(mut ctx, ap)?
+    }
+    num_real(real_power(real_rational(a.clone()), e)?)
+}
+
+/// x^e = exp(e·ln x) as a computed real, for x > 0.
+priv fn real_power(x: Real, e: rational.Rational) -> Real fails { NumError } {
+    real_exp(real_mul(real_rational(e.clone()), real_ln(x)?)?)?
+}
+
+/// √a for a rational a > 0: rational or a√n (§3.1.1).
+priv fn sqrt_rational(mut ctx: Ctx, a: rational.Rational) -> Number fails { NumError } {
+    // √(p/q) = √(pq)/q
+    let pq = a.num().mul(a.den())
+    let (s, k) = square_split(pq)
+    let c = q_new(s, a.den())
+    check_size(mut ctx, c)?
+    if is_one(k) { num_rational(c) } else { num_form(c, .Sqrt(k)) }
+}
+
+/// ln r for a rational r > 0: 0, a form ±k·ln(n), or a computed real (§3.1.2).
+priv fn ln_rational(r: rational.Rational) -> Number fails { NumError } {
+    if r.is_one() { return num_zero() }
+    let n = std.bigint.BigInt.zero()
+    let negative = false
+    if r.is_int() {
+        n = r.num()
+    } else if is_one(r.num()) {
+        n = r.den()
+        negative = true
+    } else {
+        return num_real(real_ln(real_rational(r.clone()))?)
+    }
+    let (base, k) = perfect_power(n)
+    let kq = q_big(bigu(k))
+    num_form(if negative { kq.neg() } else { kq }, .Ln(base))
+}

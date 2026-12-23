@@ -1,0 +1,341 @@
+// Showing numbers (spec §3.2.1): the result format, forms and fraction display.
+namespace bloodcalc
+
+/// How results are shown: `precision` P, `display`, `exponent` and `polar` (§3.9).
+@derive(Copy, Eq)
+pub struct Style {
+    /// Significant digits, 1–1000.
+    pub precision: u32
+    /// `display fraction`.
+    pub fraction: bool
+    /// `exponent power`: `1.2×10⁵` in place of `1.2e5`.
+    pub power: bool
+    pub polar: Polar
+}
+
+pub fn Style.defaults() -> Style { Style { precision: 10, fraction: false, power: false, polar: .Off } }
+
+/// The digits of the integer n ≠ 0 placed as d.ddd × 10^e10, by the fixed and scientific rules
+/// of §3.2.1, with trailing zeros removed; with `power`, the exponent as `×10ⁿ`.
+priv fn place(n: std.bigint.BigInt, e10: i64, power: bool) -> str {
+    let sign = if n.is_neg() { "-" } else { "" }
+    let all = n.abs().to_str()
+    let trimmed = trim_end_byte(all, '0')
+    let digits = if trimmed.is_empty() { "0" } else { trimmed }
+    if e10 >= -6 && e10 <= 14 {
+        let len = digits.len().to_i64()
+        let body = if e10 < 0 {
+            "0.${std.text.repeat("0", (0 - e10 - 1).to_u64())}$digits"
+        } else if e10 + 1 >= len {
+            "$digits${std.text.repeat("0", (e10 + 1 - len).to_u64())}"
+        } else {
+            let cut = (e10 + 1).to_u64()
+            "${digits[..cut]}.${digits[cut..]}"
+        }
+        return "$sign$body"
+    }
+    scientific(sign, digits, e10, power)
+}
+
+/// `d.ddde<exponent>`, or with `power` `d.ddd×10<superscript>` (setting `exponent`, §3.9),
+/// from the significant digits without trailing zeros.
+priv fn scientific(sign: str, digits: str, e10: i64, power: bool) -> str {
+    let first = digits[..1]
+    let rest = digits[1..]
+    let exponent = if power { "×10${superscript(e10 < 0, "${e10.unsigned_abs()}")}" } else { "e$e10" }
+    if rest.is_empty() { "$sign$first$exponent" } else { "$sign$first.$rest$exponent" }
+}
+
+/// The value rounded to `precision` significant digits, without `≈`: in the notation of the
+/// result format (§3.2.1), or with `scientific_notation` always in scientific notation. For a
+/// short rendering of `$ans` (spec §5.10).
+pub fn compact(x: Number, precision: u32, scientific_notation: bool, power: bool, mut ctx: Ctx) -> str fails { NumError } {
+    if x.is_complex() { return complex_compact(x, precision, scientific_notation, power, mut ctx)? }
+    let .Some(r) = rounded(x, precision, mut ctx)? else { return "0" }
+    if scientific_notation {
+        let sign = if r.n.is_neg() { "-" } else { "" }
+        let all = r.n.abs().to_str()
+        let digits = trim_end_byte(all, '0')
+        return scientific(sign, if digits.is_empty() { "0" } else { digits }, r.e10, power)
+    }
+    place(r.n, r.e10, power)
+}
+
+/// ⌊log10 |q|⌋ for q ≠ 0.
+pub fn floor_log10(x: rational.Rational) -> i64 {
+    let a = x.abs()
+    // Estimate from the bit sizes, then correct.
+    let b = bits(a.num()) - bits(a.den())
+    let e = (b.to_f64() * 0.30102999566398120).floor().to_i64()
+    loop {
+        let low = scale10(q_int(1), e)
+        if a < low {
+            e -= 1
+        } else if a >= low.mul(q_int(10)) {
+            e += 1
+        } else {
+            return e
+        }
+    }
+}
+
+/// Rounds to nearest integer, ties to even.
+pub fn round_half_even(x: rational.Rational) -> std.bigint.BigInt { x.round_even_bigint() }
+
+/// A value rounded to P digits: N and e10 with value ≈ N·10^(e10 − P + 1), and whether the
+/// rounding could not be decided.
+priv struct RoundedN {
+    n: std.bigint.BigInt
+    e10: i64
+    marked: bool
+}
+
+/// The digits N and exponent e10 of an exact rational q ≠ 0 rounded to P significant digits.
+priv fn round_rational(x: rational.Rational, precision: u32) -> RoundedN {
+    let p = precision.to_i64()
+    let e10 = floor_log10(x)
+    let top = ten_pow(precision.to_u64())
+    loop {
+        let n = round_half_even(scale10(x, p - 1 - e10))
+        if n.abs() >= top {
+            // Rounded up to the next power of 10.
+            e10 += 1
+            continue
+        }
+        return RoundedN { n, e10, marked: false }
+    }
+}
+
+/// The exact decimal digits of q, if it has at most `precision` significant digits.
+pub fn exact_decimal(x: rational.Rational, precision: u32, power: bool) -> Option<str> {
+    if x.is_zero() { return .Some("0") }
+    // A finite decimal has a denominator 2^a·5^b.
+    let d = x.den()
+    let a: u64 = 0
+    let b: u64 = 0
+    while is_even(d) {
+        d = d.shr(1)
+        a += 1
+    }
+    while brem(d, bigu(5)).is_zero() {
+        d = bdiv(d, bigu(5))
+        b += 1
+    }
+    if !is_one(d) { return .None }
+    let k = umax(a, b)
+    let m = x.mul(q_big(ten_pow(k))).trunc_bigint()
+    let digits = m.abs().to_str()
+    let significant = trim_end_byte(digits, '0').len()
+    if significant > precision.to_u64() { return .None }
+    // m·10^-k, with len(digits) − 1 − k as the exponent of the leading digit.
+    let e10 = digits.len().to_i64() - 1 - k.to_i64()
+    .Some(place(m, e10, power))
+}
+
+/// A value ≠ 0 that is not an exact short decimal, rounded to P significant digits. `.None` if
+/// the value is 0.
+priv fn rounded(x: Number, precision: u32, mut ctx: Ctx) -> Option<RoundedN> fails { NumError } {
+    if x.value is .Rat(r) {
+        if r.is_zero() { return .None }
+        return .Some(round_rational(r, precision))
+    }
+    let zero = compare_tolerant(x, num_zero(), mut ctx)?
+    if zero.ordering == .Equal { return .None }
+    // An estimate of e10, corrected below if it is off or the rounding carries.
+    let e10 = log10_estimate(x, mut ctx)?
+    let p = precision.to_i64()
+    let limit = ten_pow(precision.to_u64())
+    let bottom = ten_pow(precision.to_u64() - 1)
+    loop {
+        // y = x·10^s has P digits before the point; the candidate is its nearest integer.
+        let s = p - 1 - e10
+        let y = scaled(x, s, 10, mut ctx)?
+        // |y| < 10^(P+1), so 4 bits per digit and a few more put the guess within 1 of y.
+        let (lo, hi) = approximate(y, precision.to_u64() * 4 + 16, mut ctx)?
+        let guess = round_half_even(q_div_exact(lo.add(hi), q_int(2)))
+        let (n, mark) = round_against(y, guess, mut ctx)?
+        if n.abs() >= limit {
+            e10 += 1
+            continue
+        }
+        if n.abs() < bottom {
+            e10 -= 1
+            continue
+        }
+        return .Some(RoundedN { n, e10, marked: mark })
+    }
+}
+
+/// The decimal of a value that is not an exact short decimal: rounded to P digits, and whether
+/// the rounding could not be decided.
+priv fn rounded_decimal(x: Number, style: Style, mut ctx: Ctx) -> (str, bool) fails { NumError } {
+    let zero_marked = !x.is_rational()
+    match rounded(x, style.precision, mut ctx)? {
+        .Some(r) => (place(r.n, r.e10, style.power), r.marked)
+        .None => ("0", zero_marked)
+    }
+}
+
+/// The value as the result format shows it: exact if it is shown exactly, otherwise rounded to
+/// P digits. `999.9996` at P = 4 gives 1000.
+pub fn shown_value(x: Number, style: Style, mut ctx: Ctx) -> rational.Rational fails { NumError } {
+    x.need_real("this", mut ctx)?
+    if x.value is .Rat(r) {
+        if !x.marked && (style.fraction || exact_decimal(r, style.precision, style.power).is_some()) { return r.clone() }
+    }
+    let p = style.precision.to_i64()
+    match rounded(x, style.precision, mut ctx)? {
+        .Some(r) => scale10(q_big(r.n), r.e10 - p + 1)
+        .None => rational.Rational.zero()
+    }
+}
+
+/// ⌊log10 |shown value|⌋: the decimal exponent of the value as the result format shows it,
+/// after rounding to P digits. `.None` for 0.
+pub fn shown_exponent(x: Number, style: Style, mut ctx: Ctx) -> Option<i64> fails { NumError } {
+    x.need_real("this", mut ctx)?
+    if x.value is .Rat(r) {
+        if !x.marked {
+            if r.is_zero() { return .None }
+            if style.fraction || exact_decimal(r, style.precision, style.power).is_some() { return .Some(floor_log10(r)) }
+        }
+    }
+    match rounded(x, style.precision, mut ctx)? {
+        .Some(r) => .Some(r.e10)
+        .None => .None
+    }
+}
+
+/// x·radix^s as a number: an exact factor for moderate s, otherwise exp(s·ln radix). Not
+/// subject to the size limit.
+pub fn scaled(x: Number, s: i64, radix: u64, mut ctx: Ctx) -> Number fails { NumError } {
+    let most: u64 = if radix == 10 { 20_000 } else { 4096 }
+    if s.unsigned_abs() <= most {
+        let p = q_big(bigu(radix).pow(s.unsigned_abs().to_u32()))
+        let f = if s >= 0 { p } else { q_recip(p) }
+        // Unlimited, and not watched: the factor is only for display.
+        let saved_bits = ctx.exact_bits
+        let saved_watch = ctx.watch
+        ctx.exact_bits = 0xFFFF_FFFF_FFFF_FFFFu64
+        ctx.watch = Watch.nothing()
+        let r = try x.mul(num_rational(f), mut ctx)
+        ctx.exact_bits = saved_bits
+        ctx.watch = saved_watch
+        return r?
+    }
+    let ln = real_ln(real_integer(radix.to_i64()))?
+    let factor = real_exp(real_mul(real_integer(s), ln)?)?
+    num_real(real_mul(x.to_real(mut ctx)?, factor)?)
+}
+
+/// The integer nearest y, ties to even, given a guess within about 1; and whether a tie could
+/// not be decided.
+pub fn round_against(y: Number, guess: std.bigint.BigInt, mut ctx: Ctx) -> (std.bigint.BigInt, bool) fails { NumError } {
+    let n = guess.clone()
+    loop {
+        let upper = num_rational(q_big(n).add(q_half()))
+        let lower = num_rational(q_big(n).sub(q_half()))
+        let above = compare_tolerant(y, upper, mut ctx)?
+        if above.ordering == .Greater {
+            n = n.add(bigu(1))
+            continue
+        }
+        let below = compare_tolerant(y, lower, mut ctx)?
+        if below.ordering == .Less {
+            n = n.sub(bigu(1))
+            continue
+        }
+        // y is in [n − 1/2, n + 1/2]; at an (approximate) boundary, ties go to even.
+        if above.ordering == .Equal && !is_even(n) { return (n.add(bigu(1)), above.marked) }
+        if below.ordering == .Equal && !is_even(n) { return (n.sub(bigu(1)), below.marked) }
+        return (n, above.marked || below.marked)
+    }
+}
+
+pub fn constant_text(k: Constant) -> str {
+    match k {
+        .Pi => "π"
+        .Sqrt(n) => "√${n.to_str()}"
+        // An integer exponent as is, any other as a fraction (§3.1.2).
+        .Exp(r) => {
+            if r.is_one() { "e" } else if r.is_int() { "e^${r.num().to_str()}" } else { "e^(${r.num().to_str()}/${r.den().to_str()})" }
+        }
+        .Ln(n) => "ln(${n.to_str()})"
+    }
+}
+
+/// The form c·K as text (§3.2.1).
+pub fn form_text(c: rational.Rational, k: Constant) -> str {
+    let kt = constant_text(k)
+    let letter = !(k == .Pi) && !(k is .Sqrt(_))
+    let space = if letter { " " } else { "" }
+    if c.is_one() { return kt }
+    if c == q_int(-1) { return "-$kt" }
+    // An integer coefficient is written in front; any other as a fraction (§3.2.1).
+    if c.is_int() { return "${c.num().to_str()}$space$kt" }
+    let p = c.num()
+    let numerator = if is_one(p) { kt.clone() } else if p == big(-1) { "-$kt" } else { "${p.to_str()}$space$kt" }
+    "$numerator/${c.den().to_str()}"
+}
+
+/// A value in the result format (§3.2.1): the exact part (an exact decimal, fraction or form)
+/// and the rounded part, without `≈`; at least one is present. Also whether rounding could not
+/// be decided (the value is then marked, §3.1.3).
+@derive(Eq, Show)
+pub struct Parts {
+    pub exact: Option<str>
+    pub approx: Option<str>
+    pub marked: bool
+}
+
+/// `exact`, `≈ approx` or `exact ≈ approx`, with `suffix` after each part.
+pub fn Parts.join(p: Parts, suffix: str) -> str {
+    if p.exact is .Some(e) {
+        if p.approx is .Some(a) { return "$e$suffix ≈ $a$suffix" }
+        return "$e$suffix"
+    }
+    if p.approx is .Some(a) { return "≈ $a$suffix" }
+    ""
+}
+
+priv fn only(exact: Option<str>, approx: Option<str>, marked: bool) -> Parts { Parts { exact: exact.clone(), approx: approx.clone(), marked } }
+
+pub fn number_parts(x: Number, style: Style, mut ctx: Ctx) -> Parts fails { NumError } {
+    match x.value {
+        .Rat(r) => {
+            if style.fraction && !x.marked { return only(.Some(q_text(r)), .None, false) }
+            if !x.marked {
+                if exact_decimal(r, style.precision, style.power) is .Some(d) { return only(.Some(d), .None, false) }
+            }
+            if style.fraction { return only(.None, .Some(q_text(r)), false) }
+            let (d, marked) = rounded_decimal(x, style, mut ctx)?
+            only(.None, .Some(d), marked)
+        }
+        .Form { c, k } => {
+            let (d, marked) = rounded_decimal(x, style, mut ctx)?
+            only(.Some(form_text(c, k)), .Some(d), marked)
+        }
+        .RealV(_) => {
+            let (d, marked) = rounded_decimal(x, style, mut ctx)?
+            only(.None, .Some(d), marked)
+        }
+        .Complex(_) => complex_parts(x, style, mut ctx)?
+    }
+}
+
+/// A short rendering for messages: `got -4`, `got 2.5`, `got 2√2`, `got ≈ 0.8414709848`.
+pub fn brief(x: Number, mut ctx: Ctx) -> str {
+    let style = Style.defaults()
+    match x.value {
+        .Rat(r) => exact_decimal(r, style.precision, style.power) ?? q_text(r)
+        .Form { c, k } => form_text(c, k)
+        .RealV(_) => {
+            let r = try rounded_decimal(x, style, mut ctx)
+            match r {
+                .Ok(pair) => "≈ ${pair.0}"
+                .Err(_) => "a computed value"
+            }
+        }
+        .Complex(_) => complex_brief(x, mut ctx)
+    }
+}

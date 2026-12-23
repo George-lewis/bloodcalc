@@ -1,0 +1,408 @@
+// Integer helpers for the number engine: BigInt arithmetic that std leaves out, and exact
+// rationals with the size limit of spec §3.1.
+namespace bloodcalc
+
+pub fn imax(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+pub fn imin(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+pub fn umax(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+pub fn umin(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// a.div_euclid(b) for b > 0.
+pub fn idiv_floor(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && a < 0 { q - 1 } else { q }
+}
+
+/// a.rem_euclid(b) for b > 0.
+pub fn imod_floor(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+pub fn big(n: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_i64(n) }
+pub fn bigu(n: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(n) }
+
+/// The number of bits of |m| (0 for 0).
+pub fn bits(m: std.bigint.BigInt) -> i64 { m.bit_len().to_i64() }
+
+pub fn bit_count(m: std.bigint.BigInt) -> u64 { m.bit_len() }
+
+pub fn is_even(m: std.bigint.BigInt) -> bool {
+    if m.is_zero() { return true }
+    m.abs().bit_and(bigu(1)).is_zero()
+}
+
+pub fn is_one(m: std.bigint.BigInt) -> bool { m == bigu(1) }
+
+/// Truncated a / b; b ≠ 0.
+pub fn bdiv(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt { a.div(b) ?? std.bigint.BigInt.zero() }
+
+/// Truncated a % b, with a's sign; b ≠ 0.
+pub fn brem(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt { a.rem(b) ?? std.bigint.BigInt.zero() }
+
+/// ⌊a / b⌋ for b ≠ 0.
+pub fn div_floor(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    let (q, r) = a.div_rem(b) ?? (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+    if !r.is_zero() && (r.is_neg() != b.is_neg()) { q.sub(bigu(1)) } else { q }
+}
+
+/// a mod b with b's sign, for b ≠ 0.
+pub fn mod_floor(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    let r = brem(a, b)
+    if !r.is_zero() && (r.is_neg() != b.is_neg()) { r.add(b) } else { r }
+}
+
+/// m·2^n. When n < 0 the result is rounded to nearest (ties upward).
+pub fn shift(m: std.bigint.BigInt, n: i64) -> std.bigint.BigInt {
+    if n >= 0 { return m.shl(n.to_u64()) }
+    let k = n.unsigned_abs()
+    m.add(bigu(1).shl(k - 1)).shr(k)
+}
+
+/// round(a / b) for b > 0 (ties upward).
+pub fn div_round(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    div_floor(a.shl(1).add(b), b.shl(1))
+}
+
+/// ⌊√n⌋ for n ≥ 0.
+pub fn isqrt(n: std.bigint.BigInt) -> std.bigint.BigInt {
+    if n.is_neg() || n.is_zero() { return std.bigint.BigInt.zero() }
+    if n.bit_len() <= 52 {
+        // Exact enough in f64, then corrected.
+        let x = bigu(n.to_f64().sqrt().to_u64())
+        return fix_isqrt(n, x)
+    }
+    // Newton from above.
+    let x = bigu(1).shl((n.bit_len() + 1) / 2)
+    loop {
+        let y = x.add(bdiv(n, x)).shr(1)
+        if y >= x { break }
+        x = y
+    }
+    fix_isqrt(n, x)
+}
+
+priv fn fix_isqrt(n: std.bigint.BigInt, start: std.bigint.BigInt) -> std.bigint.BigInt {
+    let x = start.clone()
+    while x.mul(x) > n { x = x.sub(bigu(1)) }
+    while x.add(bigu(1)).mul(x.add(bigu(1))) <= n { x = x.add(bigu(1)) }
+    x
+}
+
+/// ⌊n^(1/k)⌋ for n ≥ 0, k ≥ 1.
+pub fn nth_root(n: std.bigint.BigInt, k: u64) -> std.bigint.BigInt {
+    if k == 1 || n.is_zero() || is_one(n) { return n.clone() }
+    if k == 2 { return isqrt(n) }
+    let kb = bigu(k)
+    let k1 = (k - 1).to_u32()
+    // Newton from above: x ← ((k−1)x + n / x^(k−1)) / k.
+    let x = bigu(1).shl((n.bit_len() + k - 1) / k)
+    loop {
+        let y = bdiv(x.mul(bigu(k - 1)).add(bdiv(n, x.pow(k1))), kb)
+        if y >= x { break }
+        x = y
+    }
+    while x.pow(k.to_u32()) > n { x = x.sub(bigu(1)) }
+    x
+}
+
+/// gcd(|a|, |b|).
+pub fn gcd(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    if a.is_zero() { return b.abs() }
+    if b.is_zero() { return a.abs() }
+    // a/b in lowest terms has denominator |b| / gcd.
+    let q = rational.Rational.from_bigint_ratio(a, b) ?? rational.Rational.one()
+    bdiv(b.abs(), q.den())
+}
+
+/// log2 |n| for n ≠ 0, from its top 64 bits, rounded up past them.
+pub fn log2_upper(n: std.bigint.BigInt) -> f64 {
+    let b = n.bit_len()
+    let s = if b > 64 { b - 64 } else { 0 }
+    let top = n.abs().shr(s).to_f64()
+    let t = if s == 0 { top } else { top + 1.0 }
+    t.log2() + s.to_f64()
+}
+
+/// (top, e) with |m| ≈ top·2^e and top < 2^64, as an f64.
+pub fn top_f64(m: std.bigint.BigInt) -> (f64, i64) {
+    let b = bits(m)
+    let s = imax(b - 64, 0)
+    (m.shr(s.to_u64()).to_f64(), s)
+}
+
+/// 2^e as an f64, clamped to its range.
+pub fn pow2f(e: i64) -> f64 { (imin(imax(e, -2000), 2000)).to_f64().exp2() }
+
+pub fn ten_pow(k: u64) -> std.bigint.BigInt { bigu(10).pow(k.to_u32()) }
+
+// ---- exact rationals ----
+
+pub fn q_int(n: i64) -> rational.Rational { rational.Rational.from_i64(n) }
+
+pub fn q_big(n: std.bigint.BigInt) -> rational.Rational { rational.Rational.from_bigint(n) }
+
+/// n/d for d ≠ 0.
+pub fn q_new(n: std.bigint.BigInt, d: std.bigint.BigInt) -> rational.Rational {
+    rational.Rational.from_bigint_ratio(n, d) ?? rational.Rational.zero()
+}
+
+pub fn q(n: i64, d: i64) -> rational.Rational { rational.Rational.from_ratio(n, d) ?? rational.Rational.zero() }
+
+pub fn q_half() -> rational.Rational { q(1, 2) }
+
+pub fn q_num(x: rational.Rational) -> std.bigint.BigInt { x.num() }
+pub fn q_den(x: rational.Rational) -> std.bigint.BigInt { x.den() }
+
+pub fn q_is_int(x: rational.Rational) -> bool { x.is_int() }
+
+/// x as a BigInt, for an integer x.
+pub fn q_to_int(x: rational.Rational) -> std.bigint.BigInt { x.trunc_bigint() }
+
+/// 1/x for x ≠ 0.
+pub fn q_recip(x: rational.Rational) -> rational.Rational { x.recip() ?? rational.Rational.zero() }
+
+pub fn q_div_exact(a: rational.Rational, b: rational.Rational) -> rational.Rational { a.div(b) ?? rational.Rational.zero() }
+
+/// 2^e as a rational.
+pub fn pow2q(e: i64) -> rational.Rational {
+    if e >= 0 { q_big(bigu(1).shl(e.to_u64())) } else { q_new(bigu(1), bigu(1).shl(e.unsigned_abs())) }
+}
+
+/// q·10^k exactly.
+pub fn scale10(x: rational.Rational, k: i64) -> rational.Rational {
+    let p = q_big(ten_pow(k.unsigned_abs()))
+    if k >= 0 { x.mul(p) } else { q_div_exact(x, p) }
+}
+
+/// The text of a rational: `n` or `n/d`.
+pub fn q_text(x: rational.Rational) -> str {
+    if x.is_int() { return x.num().to_str() }
+    "${x.num().to_str()}/${x.den().to_str()}"
+}
+
+/// The result of an operation would pass the size limit.
+priv fn check_bits(mut ctx: Ctx, estimate: u64) fails { NumError } {
+    if estimate > ctx.exact_bits { fail size_limit(ctx.exact_bits) }
+    ctx.note_exact_size(estimate)
+}
+
+/// Checks a rational's numerator and denominator against the limit.
+pub fn check_size(mut ctx: Ctx, x: rational.Rational) fails { NumError } {
+    check_bits(mut ctx, umax(x.num().bit_len(), x.den().bit_len()))?
+}
+
+pub fn q_add(mut ctx: Ctx, a: rational.Rational, b: rational.Rational) -> rational.Rational fails { NumError } {
+    // A result's size is at most the sum of the operand sizes plus one: check that bound
+    // first, and the exact size only when it is close.
+    let an = a.num().bit_len()
+    let ad = a.den().bit_len()
+    let bn = b.num().bit_len()
+    let bd = b.den().bit_len()
+    let bound = umax(umax(an + bd, bn + ad) + 1, ad + bd)
+    if bound <= ctx.exact_bits && !ctx.watching_exact_bits() {
+        ctx.note_exact_size(bound)
+        return a.add(b)
+    }
+    // a/b + c/d = (a·(d/g) + c·(b/g)) / (b/g·d), g = gcd(b, d)
+    let g = gcd(a.den(), b.den())
+    let bdg = bdiv(b.den(), g)
+    let adg = bdiv(a.den(), g)
+    let numer = umax(an + bdg.bit_len(), bn + adg.bit_len()) + 1
+    check_bits(mut ctx, umax(numer, adg.bit_len() + bd))?
+    a.add(b)
+}
+
+pub fn q_sub(mut ctx: Ctx, a: rational.Rational, b: rational.Rational) -> rational.Rational fails { NumError } {
+    q_add(mut ctx, a, b.neg())?
+}
+
+pub fn q_mul(mut ctx: Ctx, a: rational.Rational, b: rational.Rational) -> rational.Rational fails { NumError } {
+    let bound = umax(a.num().bit_len() + b.num().bit_len(), a.den().bit_len() + b.den().bit_len())
+    if bound <= ctx.exact_bits && !ctx.watching_exact_bits() {
+        ctx.note_exact_size(bound)
+        return a.mul(b)
+    }
+    // Cancel across first: (a/b)·(c/d) with g1 = gcd(a, d), g2 = gcd(c, b).
+    let g1 = gcd(a.num(), b.den())
+    let g2 = gcd(b.num(), a.den())
+    let numer = bdiv(a.num(), g1).bit_len() + bdiv(b.num(), g2).bit_len()
+    let denom = bdiv(a.den(), g2).bit_len() + bdiv(b.den(), g1).bit_len()
+    check_bits(mut ctx, umax(numer, denom))?
+    a.mul(b)
+}
+
+/// a ÷ b, for b ≠ 0.
+pub fn q_div(mut ctx: Ctx, a: rational.Rational, b: rational.Rational) -> rational.Rational fails { NumError } {
+    q_mul(mut ctx, a, q_recip(b))?
+}
+
+/// The bits of |n|^k, estimated from above.
+priv fn power_bits(n: std.bigint.BigInt, k: std.bigint.BigInt) -> u64 {
+    if n.is_zero() || is_one(n.abs()) { return 1 }
+    let kf = k.abs().to_f64()
+    let estimate = (log2_upper(n) * kf * (1.0 + 1e-12)).floor() + 1.0
+    if estimate >= 1.8e19 { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+    estimate.to_i64().to_u64()
+}
+
+/// a^k for an integer k; `.None` for 0 to a negative power.
+pub fn q_pow(mut ctx: Ctx, a: rational.Rational, k: std.bigint.BigInt) -> Option<rational.Rational> fails { NumError } {
+    if a.is_zero() {
+        if k.is_neg() { return .None }
+        if k.is_zero() { return .Some(rational.Rational.one()) }
+        return .Some(rational.Rational.zero())
+    }
+    check_bits(mut ctx, umax(power_bits(a.num(), k), power_bits(a.den(), k)))?
+    let base = if k.is_neg() { q_recip(a) } else { a.clone() }
+    let kk = k.abs()
+    if is_one(base.num().abs()) && is_one(base.den()) {
+        return .Some(if is_even(kk) { base.abs() } else { base })
+    }
+    // Past the check, |k| is small.
+    let e = kk.to_u64_checked() ?? 0
+    let n = base.num().pow(e.to_u32())
+    let d = base.den().pow(e.to_u32())
+    .Some(q_new(n, d))
+}
+
+/// n! for n ≥ 0.
+pub fn big_factorial(mut ctx: Ctx, n: std.bigint.BigInt) -> std.bigint.BigInt fails { NumError } {
+    let small = n.to_u64_checked() ?? { fail size_limit(ctx.exact_bits) }
+    if small >= 2 {
+        // Stirling: log2 n! ≤ n log2 n − n log2 e + log2(2πn)/2 + 1
+        let x = small.to_f64()
+        let estimate = x * x.log2() - x * 1.4426950408889634 + (6.283185307179586 * x).log2() / 2.0
+        if estimate > ctx.exact_bits.to_f64() + 1.0 { fail size_limit(ctx.exact_bits) }
+        let est = estimate - 1.0
+        ctx.note_exact_size(if est > 0.0 { est.to_i64().to_u64() } else { 0 })
+    }
+    product(1, small)
+}
+
+/// lo·(lo+1)·…·hi, in balanced halves without recursion.
+priv fn product(lo: u64, hi: u64) -> std.bigint.BigInt {
+    if hi < lo { return bigu(1) }
+    // Products of runs of 16, then pairwise.
+    let parts: Vec<std.bigint.BigInt> = []
+    let i = lo
+    while i <= hi {
+        let end = umin(i + 15, hi)
+        let p = bigu(1)
+        for k in i..end + 1 { p = p.mul(bigu(k)) }
+        parts.push(p)
+        i = end + 1
+    }
+    while parts.len() > 1 {
+        let next: Vec<std.bigint.BigInt> = []
+        let j: u64 = 0
+        while j + 1 < parts.len() {
+            next.push(parts[j].mul(parts[j + 1]))
+            j += 2
+        }
+        if j < parts.len() { next.push(parts[j].clone()) }
+        parts = next
+    }
+    parts[0].clone()
+}
+
+/// The exact k-th root of n ≥ 0, if n is a perfect k-th power.
+pub fn exact_root(n: std.bigint.BigInt, k: u64) -> Option<std.bigint.BigInt> {
+    if n.is_neg() { return .None }
+    if n.is_zero() || is_one(n) || k == 1 { return .Some(n.clone()) }
+    // A k-th power other than 0 and 1 has at least k + 1 bits.
+    if k >= n.bit_len() { return .None }
+    let root = nth_root(n, k)
+    if root.pow(k.to_u32()) == n { .Some(root) } else { .None }
+}
+
+/// n = s²·k for n > 0, with k square-free as far as can be found.
+///
+/// Primes below 2^16 are divided out; what is left is checked for being a perfect square.
+/// A cofactor with a repeated prime factor above 2^16 that is not itself a square is kept in
+/// k. The value is exact either way; only the shape of the form is affected.
+pub fn square_split(n: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    let rest = n.abs()
+    let s = bigu(1)
+    let k = bigu(1)
+    for p32 in SMALL_PRIMES {
+        let p = bigu(p32.to_u64())
+        if p.mul(p) > rest { break }
+        let count: u64 = 0
+        loop {
+            let (qt, r) = rest.div_rem(p) ?? (rest.clone(), bigu(1))
+            if !r.is_zero() { break }
+            rest = qt
+            count += 1
+        }
+        if count >= 2 { s = s.mul(p.pow((count / 2).to_u32())) }
+        if count % 2 == 1 { k = k.mul(p) }
+    }
+    let root = isqrt(rest)
+    if root.mul(root) == rest { s = s.mul(root) } else { k = k.mul(rest) }
+    (s, k)
+}
+
+/// Whether ℓ is prime (ℓ small).
+priv fn is_small_prime(l: u64) -> bool {
+    if l < 2 { return false }
+    let d: u64 = 2
+    while d * d <= l {
+        if l % d == 0 { return false }
+        d += 1
+    }
+    true
+}
+
+/// a^e mod m, for m < 2^32.
+priv fn pow_mod(a0: u64, e0: u64, m: u64) -> u64 {
+    let result = 1 % m
+    let a = a0 % m
+    let e = e0
+    while e > 0 {
+        if e & 1 == 1 { result = result * a % m }
+        a = a * a % m
+        e = e >> 1
+    }
+    result
+}
+
+/// Whether n can be a perfect k-th power (k prime): a quick test that rejects almost every
+/// n that is not. For a prime ℓ ≡ 1 (mod k), a k-th power is 0 or a k-th power residue mod ℓ.
+priv fn may_be_power(n: std.bigint.BigInt, k: u64) -> bool {
+    let found: u64 = 0
+    let j: u64 = 1
+    while found < 6 {
+        if k > 0x7FFF_FFFF { return true }
+        let l = k * 2 * j + 1
+        j += 1
+        if l >= 0x1_0000_0000 { return true }
+        if !is_small_prime(l) { continue }
+        found += 1
+        let r = brem(n, bigu(l)).to_u64_checked() ?? 0
+        if r != 0 && pow_mod(r, (l - 1) / k, l) != 1 { return false }
+    }
+    true
+}
+
+/// n = b^k for n ≥ 2, with the largest such k (so b is not a perfect power).
+pub fn perfect_power(n: std.bigint.BigInt) -> (std.bigint.BigInt, u64) {
+    let base = n.clone()
+    let exponent: u64 = 1
+    let changed = true
+    while changed {
+        changed = false
+        for p32 in SMALL_PRIMES {
+            let p = p32.to_u64()
+            if p >= base.bit_len() { break }
+            if !may_be_power(base, p) { continue }
+            if exact_root(base, p) is .Some(root) {
+                base = root
+                exponent = exponent * p
+                changed = true
+                break
+            }
+        }
+    }
+    (base, exponent)
+}
