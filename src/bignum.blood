@@ -53,9 +53,15 @@ pub fn mod_floor(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigIn
 }
 
 /// m·2^n. When n < 0 the result is rounded to nearest (ties upward).
+/// The largest |e| for which 2^e is built as an exact number: past it a BigInt would exceed
+/// its size limit.
+pub const MAX_SCALE_BITS: u64 = 536_000_000
+
 pub fn shift(m: std.bigint.BigInt, n: i64) -> std.bigint.BigInt {
     if n >= 0 { return m.shl(n.to_u64()) }
     let k = n.unsigned_abs()
+    // |m| < 2^(k−1): the nearest integer is 0, without building 2^(k−1).
+    if k > m.bit_len() + 1 { return bigu(0) }
     m.add(bigu(1).shl(k - 1)).shr(k)
 }
 

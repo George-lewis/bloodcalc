@@ -1,0 +1,291 @@
+// Command-line options (spec §5.1, §5.2).
+namespace bloodcalc
+
+@derive(Copy, Eq)
+pub enum ColorWhen { Auto, Always, Never }
+
+@derive(Copy, Eq)
+pub enum EchoWhen { EAuto, EAlways, ENever }
+
+@derive(Copy, Eq)
+pub enum InitMode { Missing, Overwrite }
+
+pub struct Args {
+    pub file: Option<str>
+    pub rc: Option<str>
+    pub no_rc: bool
+    /// The settings given as options, as `:set` commands. They run before and after the RC
+    /// file, so that options win over it (spec §5.2).
+    pub settings: Vec<str>
+    pub color: ColorWhen
+    pub theme: Option<str>
+    pub dump_theme: Option<str>
+    pub init: Option<InitMode>
+    pub echo: EchoWhen
+    pub expression: Vec<str>
+    /// `--help` or `--version`: print this and exit 0.
+    pub print: Option<str>
+}
+
+/// A usage error: printed with the usage line, exit code 2.
+pub struct UsageError {
+    pub message: str
+}
+
+pub fn usage_text(message: str) -> str {
+    "error: $message\n\nUsage: $PROGRAM [OPTIONS] [EXPRESSION]...\n\nFor more information, try '--help'."
+}
+
+priv struct Opt {
+    name: str
+    value: str
+}
+
+/// Options that take a value, and the name of the value in messages.
+priv const VALUE_OPTIONS: [(str, str); 15] = [
+    ("file", "FILE"), ("rc", "FILE"), ("precision", "N"), ("display", "MODE"), ("exponent", "MODE"),
+    ("polar", "MODE"), ("base", "BASE"), ("units", "MODE"), ("compare", "MODE"),
+    ("compare-digits", "N"), ("exact-bits", "N"), ("max-depth", "N"), ("seed", "N"),
+    ("color", "WHEN"), ("theme", "NAME"),
+]
+
+priv fn value_name(option: str) -> Option<str> {
+    for o in VALUE_OPTIONS {
+        if o.0 == option { return .Some(o.1.clone()) }
+    }
+    .None
+}
+
+priv fn is_negative_number(arg: str) -> bool {
+    if !arg.starts_with("-") || arg.len() < 2 { return false }
+    let c = arg.byte(1)
+    (c >= 0x30 && c <= 0x39) || c == 0x2E
+}
+
+priv fn invalid(option: str, value: str, why: str) -> UsageError {
+    let shown = value_name(option) ?? "VALUE"
+    UsageError { message: "invalid value '$value' for '--$option <$shown>': $why" }
+}
+
+priv fn one_of(option: str, value: str, words: [str]) -> str fails { UsageError } {
+    for w in words {
+        if w == value { return value.clone() }
+    }
+    let list: Vec<str> = []
+    for w in words { list.push(w.clone()) }
+    fail invalid(option, value, "possible values: ${std.text.join(list, ", ")}")
+}
+
+priv fn in_range(option: str, value: str, lo: u64, hi: u64) -> u64 fails { UsageError } {
+    let n = std.num.parse_u64(value) ?? { fail invalid(option, value, "invalid digit found in string") }
+    if n < lo || n > hi { fail invalid(option, value, "$n is not in $lo..=$hi") }
+    n
+}
+
+pub fn parse_args(argv: Vec<str>) -> Args fails { UsageError } {
+    let a = Args {
+        file: .None, rc: .None, no_rc: false, settings: [], color: .Auto, theme: .None,
+        dump_theme: .None, init: .None, echo: .EAuto, expression: [], print: .None,
+    }
+    let precision: Option<u64> = .None
+    let display: Option<str> = .None
+    let exponent: Option<str> = .None
+    let polar: Option<str> = .None
+    let base: Option<str> = .None
+    let units: Option<str> = .None
+    let complex = false
+    let compare: Option<str> = .None
+    let compare_digits: Option<u64> = .None
+    let exact_bits: Option<u64> = .None
+    let max_depth: Option<u64> = .None
+    let seed: Option<u64> = .None
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        i += 1
+        if arg == "--" {
+            while i < argv.len() {
+                a.expression.push(argv[i].clone())
+                i += 1
+            }
+            break
+        }
+        if is_negative_number(arg) || !arg.starts_with("-") || arg == "-" {
+            // The first expression word: it and everything after it are the expression.
+            a.expression.push(arg)
+            while i < argv.len() {
+                a.expression.push(argv[i].clone())
+                i += 1
+            }
+            break
+        }
+        if arg == "-h" || arg == "--help" {
+            a.print = .Some(HELP)
+            return a
+        }
+        if arg == "-V" || arg == "--version" {
+            a.print = .Some("$PROGRAM $VERSION")
+            return a
+        }
+        let name = ""
+        let attached: Option<str> = .None
+        if arg == "-f" {
+            name = "file"
+        } else if arg.starts_with("--") {
+            let body = arg[2..].clone()
+            if (try std.text.split_once(body, "=")) is .Ok(pair) {
+                name = pair.before.clone()
+                attached = .Some(pair.after.clone())
+            } else {
+                name = body
+            }
+        } else {
+            fail UsageError { message: "unexpected argument '$arg' found" }
+        }
+        // Flags, and options whose value is optional and must be attached with `=`.
+        match name {
+            "no-rc" => { a.no_rc = true; continue }
+            "complex" => { complex = true; continue }
+            "strict" => { compare = .Some("strict"); continue }
+            "no-echo" => { a.echo = .ENever; continue }
+            "echo" => {
+                a.echo = match attached ?? "always" {
+                    "auto" => .EAuto
+                    "always" => .EAlways
+                    "never" => .ENever
+                    v => fail invalid("echo", v, "possible values: auto, always, never")
+                }
+                continue
+            }
+            "dump-theme" => { a.dump_theme = .Some(attached ?? "default"); continue }
+            "init" => {
+                a.init = match attached ?? "missing" {
+                    "missing" => .Some(.Missing)
+                    "overwrite" => .Some(.Overwrite)
+                    v => fail invalid("init", v, "possible values: missing, overwrite")
+                }
+                continue
+            }
+            _ => {}
+        }
+        if value_name(name).is_none() { fail UsageError { message: "unexpected argument '$arg' found" } }
+        let value = match attached {
+            .Some(v) => v
+            .None => {
+                if i >= argv.len() {
+                    fail UsageError { message: "a value is required for '--$name <${value_name(name) ?? "VALUE"}>' but none was supplied" }
+                }
+                i += 1
+                argv[i - 1].clone()
+            }
+        }
+        match name {
+            "file" => a.file = .Some(value)
+            "rc" => a.rc = .Some(value)
+            "precision" => precision = .Some(in_range(name, value, 1, 1000)?)
+            "display" => display = .Some(one_of(name, value, ["decimal", "fraction"])?)
+            "exponent" => exponent = .Some(one_of(name, value, ["e", "power"])?)
+            "polar" => polar = .Some(one_of(name, value, ["off", "angle", "exp"])?)
+            "units" => units = .Some(one_of(name, value, ["written", "best", "base"])?)
+            "compare" => compare = .Some(one_of(name, value, ["tolerant", "strict"])?)
+            "base" => {
+                let word = value.lower()
+                let ok = word == "dec" || word == "hex" || word == "oct" || word == "bin"
+                let n = std.num.parse_u64(word) ?? 0
+                if !ok && (n < 2 || n > 36) { fail invalid(name, value, "expected dec, hex, oct, bin or a number from 2 to 36") }
+                base = .Some(word)
+            }
+            "compare-digits" => compare_digits = .Some(in_range(name, value, 10, 10_000)?)
+            "exact-bits" => exact_bits = .Some(in_range(name, value, 1024, 16_777_216)?)
+            "max-depth" => max_depth = .Some(in_range(name, value, 1, 10_000)?)
+            "seed" => seed = .Some(std.num.parse_u64(value) ?? { fail invalid(name, value, "invalid digit found in string") })
+            "color" => a.color = match one_of(name, value, ["auto", "always", "never"])? {
+                "always" => .Always
+                "never" => .Never
+                _ => .Auto
+            }
+            "theme" => a.theme = .Some(value)
+            _ => {}
+        }
+    }
+    if a.file.is_some() && !a.expression.is_empty() {
+        fail UsageError { message: "the argument '--file <FILE>' cannot be used with '[EXPRESSION]...'" }
+    }
+    if precision is .Some(p) { a.settings.push(":set precision $p") }
+    if display is .Some(d) { a.settings.push(":set display $d") }
+    if exponent is .Some(e) { a.settings.push(":set exponent $e") }
+    if polar is .Some(p) { a.settings.push(":set polar $p") }
+    if base is .Some(b) { a.settings.push(":set base $b") }
+    if units is .Some(u) { a.settings.push(":set units $u") }
+    if complex { a.settings.push(":set complex on") }
+    if compare is .Some(c) { a.settings.push(":set compare $c") }
+    if compare_digits is .Some(n) { a.settings.push(":set compare_digits $n") }
+    if exact_bits is .Some(n) { a.settings.push(":set exact_bits $n") }
+    if max_depth is .Some(n) { a.settings.push(":set max_depth $n") }
+    if seed is .Some(n) { a.settings.push(":set seed $n") }
+    a
+}
+
+/// Whether to echo: for `auto`, whether stdout is a terminal.
+pub fn Args.echoes(a: Args, stdout_is_terminal: bool) -> bool {
+    match a.echo {
+        .EAuto => stdout_is_terminal
+        .EAlways => true
+        .ENever => false
+    }
+}
+
+pub const HELP: str = """
+A calculator with exact numbers, units and user functions
+
+Usage: bloodcalc [OPTIONS] [EXPRESSION]...
+
+Arguments:
+  [EXPRESSION]...  A statement to run (one-shot mode); several arguments are joined with spaces
+
+Options:
+  -f, --file <FILE>         Script mode, reading FILE (- means stdin)
+      --rc <FILE>           Use FILE as the RC file
+      --no-rc               Do not run any RC file
+      --precision <N>       Significant digits in results, 1-1000
+      --display <MODE>      Show exact fractions as decimals or as p/q [decimal, fraction]
+      --exponent <MODE>     Write scientific notation as 1.2e5 or 1.2×10⁵ [e, power]
+      --polar <MODE>        Show complex numbers as 3 + 4i, 5∠53.13° or 5 e^(0.93i) [off, angle, exp]
+      --base <BASE>         Default output base: dec, hex, oct, bin or 2-36
+      --units <MODE>        Default display unit of quantities [written, best, base]
+      --complex             Give complex results where a real function has no real one
+      --compare <MODE>      What to do when a comparison cannot be decided [tolerant, strict]
+      --strict              The same as --compare strict
+      --compare-digits <N>  Digits computed before a comparison counts as undecided, 10-10000
+      --exact-bits <N>      Size limit for exact numbers, in bits, 1024-16777216
+      --max-depth <N>       Limit for nested function calls, 1-10000
+      --seed <N>            Seed the random number generator
+      --color <WHEN>        Use colour: auto, always or never [default: auto]
+      --theme <NAME>        Colour theme: a built-in name, a name from the themes folder, or a path
+      --dump-theme[=<NAME>] Print a theme file to start your own, and exit
+      --init[=<MODE>]       Write the RC file and the config file from their templates, and exit
+      --echo[=<WHEN>]       Show each statement with its result: auto, always or never
+      --no-echo             The same as --echo=never: print only plain values
+  -h, --help                Print help
+  -V, --version             Print version
+
+Modes:
+  bloodcalc EXPRESSION...   one-shot: run one statement
+  bloodcalc -f FILE         script: run each statement of FILE (- for stdin)
+  bloodcalc                 interactive, or script mode if stdin is not a terminal
+  One-shot and script mode show each statement with its result when stdout is a terminal,
+  and only the value otherwise, without ≈: bloodcalc '2/3' | cat prints 0.6666666667.
+
+Quoting:
+  Shells give special meaning to * ! $$ # ( ) { } ; and '. Put the expression in single
+  quotes: bloodcalc '2 * (3 + 4)'. A radix literal such as 16'ff contains ', so inside
+  single quotes write 16'\\''ff, or use the prefixes 0x, 0o and 0b instead.
+  An expression may start with a negative number (bloodcalc -5 + 1); for anything else
+  that starts with -, put -- first: bloodcalc -- '-pi'.
+
+Files:
+  RC file   $$XDG_CONFIG_HOME/bloodcalc/rc (or BLOODCALC_RC, or --rc)
+  Config    $$XDG_CONFIG_HOME/bloodcalc/config.toml (theme = "NAME")
+  Themes    $$XDG_CONFIG_HOME/bloodcalc/themes/NAME.toml
+  History   $$XDG_STATE_HOME/bloodcalc/history
+"""

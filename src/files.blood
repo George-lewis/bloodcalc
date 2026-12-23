@@ -1,0 +1,66 @@
+// The RC file (spec §5.5) and the default file locations (§5.9).
+namespace bloodcalc
+
+pub struct RcFile {
+    pub path: str
+    pub text: str
+}
+
+pub struct FileError {
+    pub message: str
+}
+
+/// `$VAR/bloodcalc`, if the XDG variable `var` is set to an absolute path.
+priv fn xdg(var: str) -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var(var) ?? { return .None }
+    if !v.starts_with("/") { return .None }
+    .Some("$v/$PROGRAM")
+}
+
+priv fn home_dir() -> Option<str> needs { std.sys.Env } {
+    let h = std.sys.Env.var("HOME") ?? { return .None }
+    if h.is_empty() { .None } else { .Some(h) }
+}
+
+/// The config folder: `$XDG_CONFIG_HOME/bloodcalc`, or `~/.config/bloodcalc`.
+pub fn config_dir() -> Option<str> needs { std.sys.Env } {
+    if xdg("XDG_CONFIG_HOME") is .Some(d) { return .Some(d) }
+    let h = home_dir() ?? { return .None }
+    .Some("$h/.config/$PROGRAM")
+}
+
+/// The state folder, for the history: `$XDG_STATE_HOME/bloodcalc`, or `~/.local/state/bloodcalc`.
+pub fn state_dir() -> Option<str> needs { std.sys.Env } {
+    if xdg("XDG_STATE_HOME") is .Some(d) { return .Some(d) }
+    let h = home_dir() ?? { return .None }
+    .Some("$h/.local/state/$PROGRAM")
+}
+
+pub fn history_path() -> Option<str> needs { std.sys.Env } {
+    let d = state_dir() ?? { return .None }
+    .Some("$d/history")
+}
+
+/// Where the RC file is, and whether it was named (`--rc`, `BLOODCALC_RC`) or is the default.
+pub fn rc_path(option: Option<str>) -> Option<(str, bool)> needs { std.sys.Env } {
+    if option is .Some(p) { return .Some((p.clone(), true)) }
+    if std.sys.Env.var("BLOODCALC_RC") is .Some(p) {
+        if !p.is_empty() { return .Some((p, true)) }
+    }
+    let d = config_dir() ?? { return .None }
+    .Some(("$d/rc", false))
+}
+
+/// The RC file's text. A missing default file gives `.None`; a named file that cannot be read
+/// is an error (spec §5.5).
+pub fn read_rc(option: Option<str>) -> Option<RcFile> needs { std.sys.Env, std.sys.Fs } fails { FileError } {
+    let (path, named) = rc_path(option) ?? { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound && !named { return .None }
+            fail FileError { message: "cannot read RC file $path: ${kind.message()}" }
+        }
+        std.Malformed { .. } => fail FileError { message: "cannot read RC file $path: stream did not contain valid UTF-8" }
+    }
+    .Some(RcFile { path, text })
+}

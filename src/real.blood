@@ -54,7 +54,6 @@ pub enum ROp {
     Atan
 }
 
-@derive(Eq)
 pub struct RNode {
     pub op: ROp
     /// Children, as indices of earlier nodes.
@@ -65,11 +64,24 @@ pub struct RNode {
     /// The value of `Rat`.
     pub value: rational.Rational
     pub depth: u32
+    /// The node's identity: a copy of a value keeps its nodes' ids, so the copies share what
+    /// evaluating them found (see `Ctx.balls`).
+    pub id: u64
 }
 
-@derive(Eq)
 pub struct Real {
     pub nodes: Vec<RNode>
+}
+
+/// Two reals are the same value when they are the same node.
+pub fn Real.same(x: Real, y: Real) -> bool { x.root_id() == y.root_id() }
+
+pub fn Real.root_id(x: Real) -> u64 { x.nodes[x.nodes.len() - 1].id }
+
+/// A node's ball and the working precision it was found at.
+pub struct CachedBall {
+    pub w: u64
+    pub ball: Ball
 }
 
 priv fn ROp.arity(op: ROp) -> u64 {
@@ -80,15 +92,20 @@ priv fn ROp.arity(op: ROp) -> u64 {
     }
 }
 
-priv fn leaf(op: ROp, value: rational.Rational) -> Real {
-    Real { nodes: [RNode { op, a: 0, b: 0, n: 0, value: value.clone(), depth: 1 }] }
+priv fn fresh_id(mut ctx: Ctx) -> u64 {
+    ctx.next_id += 1
+    ctx.next_id
 }
 
-pub fn real_rational(value: rational.Rational) -> Real { leaf(.Rat, value) }
+priv fn leaf(op: ROp, value: rational.Rational, mut ctx: Ctx) -> Real {
+    Real { nodes: [RNode { op, a: 0, b: 0, n: 0, value: value.clone(), depth: 1, id: fresh_id(mut ctx) }] }
+}
 
-pub fn real_integer(n: i64) -> Real { leaf(.Rat, q_int(n)) }
+pub fn real_rational(value: rational.Rational, mut ctx: Ctx) -> Real { leaf(.Rat, value, mut ctx) }
 
-pub fn real_pi() -> Real { leaf(.Pi, rational.Rational.zero()) }
+pub fn real_integer(n: i64, mut ctx: Ctx) -> Real { leaf(.Rat, q_int(n), mut ctx) }
+
+pub fn real_pi(mut ctx: Ctx) -> Real { leaf(.Pi, rational.Rational.zero(), mut ctx) }
 
 pub fn Real.depth(x: Real) -> u32 { x.nodes[x.nodes.len() - 1].depth }
 
@@ -101,65 +118,81 @@ priv fn too_complex(reason: TooComplex) -> NumError {
     num_error(.TooComplexKind, "this value is too complex to compute ($why)")
 }
 
-/// Appends the nodes of `x` to `out`, and returns the index of its root there.
-priv fn append(mut out: Vec<RNode>, x: Real) -> u64 {
-    let off = out.len()
+/// Appends the nodes of `x` that `out` does not hold yet (by id) to `out`, and returns the
+/// index of x's root there. `index` maps the ids in `out` to their positions.
+priv fn append(mut out: Vec<RNode>, mut index: Map<u64, u64>, x: Real) -> u64 {
+    // Where each node of x is in `out`.
+    let place: Vec<u64> = []
     for node in x.nodes {
+        if index.lookup(node.id) is .Some(at) {
+            place.push(at)
+            continue
+        }
         let arity = node.op.arity()
         out.push(RNode {
             op: node.op
-            a: if arity >= 1 { node.a + off } else { 0 }
-            b: if arity >= 2 { node.b + off } else { 0 }
+            a: if arity >= 1 { place[node.a] } else { 0 }
+            b: if arity >= 2 { place[node.b] } else { 0 }
             n: node.n
             value: node.value.clone()
             depth: node.depth
+            id: node.id
         })
+        index.insert(node.id, out.len() - 1)
+        place.push(out.len() - 1)
     }
-    out.len() - 1
+    place[place.len() - 1]
 }
 
-priv fn finish(move nodes: Vec<RNode>, op: ROp, a: u64, b: u64, n: i64) -> Real fails { NumError } {
+priv fn finish(move nodes: Vec<RNode>, op: ROp, a: u64, b: u64, n: i64, mut ctx: Ctx) -> Real fails { NumError } {
     let da = nodes[a].depth
     let db = if op.arity() >= 2 { nodes[b].depth } else { 0 }
     let depth = 1 + (if da > db { da } else { db })
     if depth > MAX_DEPTH { fail too_complex(.Depth) }
     if nodes.len() + 1 > MAX_NODES { fail too_complex(.Nodes) }
     let out = nodes
-    out.push(RNode { op, a, b, n, value: rational.Rational.zero(), depth })
+    out.push(RNode { op, a, b, n, value: rational.Rational.zero(), depth, id: fresh_id(mut ctx) })
     Real { nodes: out }
 }
 
-priv fn unary(x: Real, op: ROp, n: i64) -> Real fails { NumError } {
+priv fn unary(x: Real, op: ROp, n: i64, mut ctx: Ctx) -> Real fails { NumError } {
     let nodes = x.nodes.clone()
     let a = nodes.len() - 1
-    finish(move nodes, op, a, 0, n)?
+    finish(move nodes, op, a, 0, n, mut ctx)?
 }
 
-priv fn binary(x: Real, y: Real, op: ROp) -> Real fails { NumError } {
+/// Combines two values. Nodes they share (by id) are kept once, so the node count is the
+/// number of distinct nodes.
+priv fn binary(x: Real, y: Real, op: ROp, mut ctx: Ctx) -> Real fails { NumError } {
     let nodes = x.nodes.clone()
     let a = nodes.len() - 1
-    if x == y { return finish(move nodes, op, a, a, 0)? }
-    let b = append(mut nodes, y)
-    finish(move nodes, op, a, b, 0)?
+    if x.same(y) { return finish(move nodes, op, a, a, 0, mut ctx)? }
+    let index: Map<u64, u64> = Map.new()
+    for i in 0..nodes.len() { index.insert(nodes[i].id, i) }
+    let b = append(mut nodes, mut index, y)
+    finish(move nodes, op, a, b, 0, mut ctx)?
 }
 
-pub fn real_add(a: Real, b: Real) -> Real fails { NumError } { binary(a, b, .Add)? }
-pub fn real_sub(a: Real, b: Real) -> Real fails { NumError } { binary(a, real_neg(b)?, .Add)? }
-pub fn real_neg(a: Real) -> Real fails { NumError } { unary(a, .Neg, 0)? }
-pub fn real_abs(a: Real) -> Real fails { NumError } { unary(a, .Abs, 0)? }
-pub fn real_mul(a: Real, b: Real) -> Real fails { NumError } { binary(a, b, .Mul)? }
+pub fn real_add(a: Real, b: Real, mut ctx: Ctx) -> Real fails { NumError } { binary(a, b, .Add, mut ctx)? }
+pub fn real_sub(a: Real, b: Real, mut ctx: Ctx) -> Real fails { NumError } {
+    let nb = real_neg(b, mut ctx)?
+    binary(a, nb, .Add, mut ctx)?
+}
+pub fn real_neg(a: Real, mut ctx: Ctx) -> Real fails { NumError } { unary(a, .Neg, 0, mut ctx)? }
+pub fn real_abs(a: Real, mut ctx: Ctx) -> Real fails { NumError } { unary(a, .Abs, 0, mut ctx)? }
+pub fn real_mul(a: Real, b: Real, mut ctx: Ctx) -> Real fails { NumError } { binary(a, b, .Mul, mut ctx)? }
 /// 1/a, for `a` proven non-zero.
-pub fn real_inv(a: Real) -> Real fails { NumError } { unary(a, .Inv, 0)? }
+pub fn real_inv(a: Real, mut ctx: Ctx) -> Real fails { NumError } { unary(a, .Inv, 0, mut ctx)? }
 /// a·2^n.
-pub fn real_scale(a: Real, n: i64) -> Real fails { NumError } { unary(a, .Shift, n)? }
+pub fn real_scale(a: Real, n: i64, mut ctx: Ctx) -> Real fails { NumError } { unary(a, .Shift, n, mut ctx)? }
 /// √a, for `a` proven non-negative.
-pub fn real_sqrt(a: Real) -> Real fails { NumError } { unary(a, .Sqrt, 0)? }
-pub fn real_exp(a: Real) -> Real fails { NumError } { unary(a, .Exp, 0)? }
+pub fn real_sqrt(a: Real, mut ctx: Ctx) -> Real fails { NumError } { unary(a, .Sqrt, 0, mut ctx)? }
+pub fn real_exp(a: Real, mut ctx: Ctx) -> Real fails { NumError } { unary(a, .Exp, 0, mut ctx)? }
 /// ln a, for `a` proven positive.
-pub fn real_ln(a: Real) -> Real fails { NumError } { unary(a, .Ln, 0)? }
-pub fn real_sin(a: Real) -> Real fails { NumError } { unary(a, .Sin, 0)? }
-pub fn real_cos(a: Real) -> Real fails { NumError } { unary(a, .Cos, 0)? }
-pub fn real_atan(a: Real) -> Real fails { NumError } { unary(a, .Atan, 0)? }
+pub fn real_ln(a: Real, mut ctx: Ctx) -> Real fails { NumError } { unary(a, .Ln, 0, mut ctx)? }
+pub fn real_sin(a: Real, mut ctx: Ctx) -> Real fails { NumError } { unary(a, .Sin, 0, mut ctx)? }
+pub fn real_cos(a: Real, mut ctx: Ctx) -> Real fails { NumError } { unary(a, .Cos, 0, mut ctx)? }
+pub fn real_atan(a: Real, mut ctx: Ctx) -> Real fails { NumError } { unary(a, .Atan, 0, mut ctx)? }
 
 // ---- radii ----
 
@@ -298,8 +331,9 @@ priv fn run_kernel(mut c: Consts, k: Kernel, x: std.bigint.BigInt, scale: u64) -
 }
 
 /// The input of a kernel at kernel scale `scale`, and the radius with its rounding error.
-priv fn kernel_input(x: Ball, scale: u64) -> (std.bigint.BigInt, Rad) {
+priv fn kernel_input(x: Ball, scale: u64) -> (std.bigint.BigInt, Rad) fails { NumError } {
     let s = scale.to_i64()
+    if x.e + s > MAX_SCALE_BITS.to_i64() { fail too_large() }
     let input = shift(x.m, x.e + s)
     let input_error = if x.e + s >= 0 { rad_zero() } else { rad_pow2(0 - s - 1) }
     (input, x.r.plus(input_error))
@@ -443,7 +477,7 @@ priv fn eval_node(node: RNode, balls: [Ball], w: u64, mut c: Consts) -> Ball fai
                 ball_rounded(move m, e, a.r.plus(error), w + 8)
             }
             let scale = kernel_scale(w, 1, reduced.e)?
-            let (input, r) = kernel_input(reduced, scale)
+            let (input, r) = kernel_input(reduced, scale)?
             let result = fixed_exp(mut c, input, scale)
             // exp' = exp ≤ exp(mid)·exp(r), with exp(mid) ≤ (|m| + ulps)·2^-s and
             // exp(r) ≤ 1 + 2r for r ≤ 1.
@@ -465,7 +499,7 @@ priv fn eval_node(node: RNode, balls: [Ball], w: u64, mut c: Consts) -> Ball fai
             let scale = kernel_scale(w, 0, a.e)?
             // ln' = 1/x ≤ 1/lower
             let lip = recip_bound(low.0, a.e)
-            let (input, r) = kernel_input(a, scale)
+            let (input, r) = kernel_input(a, scale)?
             let result = fixed_ln(mut c, input, scale)
             kernel_ball(move result, r, lip, scale, w)
         }
@@ -480,30 +514,63 @@ priv fn eval_node(node: RNode, balls: [Ball], w: u64, mut c: Consts) -> Ball fai
                 .Cos => .KCos
                 _ => .KAtan
             }
-            let (input, r) = kernel_input(a, scale)
+            let (input, r) = kernel_input(a, scale)?
             let result = run_kernel(mut c, kernel, input, scale)
             kernel_ball(move result, r, rad_pow2(0), scale, w)
         }
     }
 }
 
-/// The ball of `x` at working precision `w`, evaluating its graph bottom-up.
-priv fn root_ball(x: Real, w: u64, mut c: Consts) -> Ball fails { NumError } {
-    let balls: Vec<Ball> = []
+/// The most node balls kept between evaluations; past it the cache starts again empty.
+priv const MAX_CACHED_BALLS: u64 = 200_000
+
+/// The ball of `x` at working precision `w`, evaluating its graph bottom-up. A node already
+/// evaluated at `w` or more keeps that ball, and the nodes below it are not visited.
+priv fn root_ball(x: Real, w: u64, mut ctx: Ctx) -> Ball fails { NumError } {
+    let n = x.nodes.len()
+    let cached: Vec<Option<Ball>> = []
     for node in x.nodes {
-        let b = eval_node(node, balls.view_of(), w, mut c)?
-        balls.push(b)
+        let hit: Option<Ball> = .None
+        if ctx.balls.lookup(node.id) is .Some(cb) {
+            if cb.w >= w { hit = .Some(cb.ball.clone()) }
+        }
+        cached.push(hit)
     }
-    let last = balls.len() - 1
-    let top = balls[last]
+    if cached[n - 1] is .Some(b) { return b.clone() }
+    // The nodes this evaluation visits: from the root down, through nodes not done yet.
+    let needed: Vec<bool> = []
+    for _ in 0..n { needed.push(false) }
+    needed[n - 1] = true
+    let i = n
+    while i > 0 {
+        i -= 1
+        if !needed[i] || cached[i].is_some() { continue }
+        let arity = x.nodes[i].op.arity()
+        if arity >= 1 { needed[x.nodes[i].a] = true }
+        if arity >= 2 { needed[x.nodes[i].b] = true }
+    }
+    if ctx.balls.len() > MAX_CACHED_BALLS { ctx.balls = Map.new() }
+    let balls: Vec<Ball> = []
+    for k in 0..n {
+        if cached[k] is .Some(b) {
+            balls.push(b.clone())
+        } else if needed[k] {
+            let b = eval_node(x.nodes[k], balls.view_of(), w, mut ctx.consts)?
+            ctx.balls.insert(x.nodes[k].id, CachedBall { w, ball: b.clone() })
+            balls.push(b)
+        } else {
+            balls.push(ball_unknown())
+        }
+    }
+    let top = balls[n - 1]
     Ball { m: top.m.clone(), e: top.e, r: top.r, known: top.known }
 }
 
 /// An interval (m − R)·2^e ≤ x ≤ (m + R)·2^e from x's ball at working precision `w`, as
 /// (m − R, m + R, e); `.None` while the bound is unknown (a wider precision is needed).
-pub fn real_enclose(x: Real, w: u64, mut c: Consts) -> Option<(std.bigint.BigInt, std.bigint.BigInt, i64)> fails { NumError } {
+pub fn real_enclose(x: Real, w: u64, mut ctx: Ctx) -> Option<(std.bigint.BigInt, std.bigint.BigInt, i64)> fails { NumError } {
     if w > MAX_WORKING_BITS { fail too_complex(.Precision) }
-    let b = root_ball(x, w, mut c)?
+    let b = root_ball(x, w, mut ctx)?
     if !b.known { return .None }
     let r = b.r.ceil_at(b.e)
     .Some((b.m.sub(r), b.m.add(r), b.e))

@@ -1,0 +1,9 @@
+// Colour themes (spec §5.7, §5.10).
+namespace bloodcalc
+
+/// A style for each part of the output: the escape sequence that starts it, or empty.
+pub struct Theme {
+    pub styles: Vec<str>
+}
+
+pub fn Theme.empty() -> Theme { Theme { styles: [] } }

@@ -1,0 +1,28 @@
+// Colour (spec §5.7, §6.3). With colour off, the text is exactly the plain text.
+namespace bloodcalc
+
+/// Colour decisions for stdout and stderr, and the theme.
+pub struct Painter {
+    pub out: bool
+    pub err: bool
+    pub theme: Theme
+}
+
+pub fn Painter.plain() -> Painter { Painter { out: false, err: false, theme: Theme.empty() } }
+
+/// The output of a successful statement (spec §5.6).
+pub fn Painter.outcome(p: Painter, o: Outcome) -> str { format_outcome(o) }
+
+/// `:help` and `:examples`.
+pub fn Painter.help(p: Painter, h: Help) -> str { std.text.join(h.lines(), "\n") }
+
+/// The output of a command after the command (spec §5.6).
+pub fn Painter.command(p: Painter, statement: str, output: str) -> str { format_command(statement, output) }
+
+/// Only the value of an expression or assignment, for one-shot and script mode.
+pub fn Painter.value(p: Painter, value: str) -> str { value.clone() }
+
+/// A diagnostic (spec §6.3), with `prefix` (`FILE:LINE: `) before `error:`.
+pub fn Painter.diagnostic(p: Painter, d: Diagnostic, source: str, prefix: str) -> str {
+    "$prefix${format_diagnostic(d, source)}"
+}

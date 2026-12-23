@@ -23,14 +23,16 @@ priv struct Source {
 }
 
 priv fn source_of(n: Number, mut ctx: Ctx) -> Source fails { NumError } {
-    if n.value is .Rat(r) { return Source { exact: true, q: r.clone(), x: real_integer(0) } }
+    if n.value is .Rat(r) { return Source { exact: true, q: r.clone(), x: real_integer(0, mut ctx) } }
     Source { exact: false, q: rational.Rational.zero(), x: n.to_real(mut ctx)? }
 }
+
 
 /// An interval containing the value, at working precision `w`; `.None` if not known yet.
 priv fn Source.enclose(s: Source, w: u64, mut ctx: Ctx) -> Option<(rational.Rational, rational.Rational)> fails { NumError } {
     if s.exact { return .Some((s.q.clone(), s.q.clone())) }
-    let .Some(iv) = real_enclose(s.x, w, mut ctx.consts)? else { return .None }
+    let .Some(iv) = real_enclose(s.x, w, mut ctx)? else { return .None }
+    if iv.2.unsigned_abs() > MAX_SCALE_BITS { fail too_large() }
     let scale = pow2q(iv.2)
     .Some((q_big(iv.0).mul(scale), q_big(iv.1).mul(scale)))
 }
@@ -58,6 +60,60 @@ pub fn compare_tolerant(a: Number, b: Number, mut ctx: Ctx) -> Comparison fails 
 
 priv fn is_real_value(n: Number) -> bool { n.value is .RealV(_) }
 
+priv fn is_exact_zero(n: Number) -> bool {
+    if n.value is .Rat(r) { return r.is_zero() }
+    false
+}
+
+/// A value too large to handle exactly: more than `MAX_SCALE_BITS` bits.
+pub fn too_large() -> NumError { num_error(.TooComplexKind, "this value is too complex to compute (it needs numbers of more than $MAX_SCALE_BITS bits)") }
+
+/// Whether n·2^e ≤ 1, for n ≥ 0, without building 2^|e|.
+priv fn scaled_at_most_one(n: std.bigint.BigInt, e: i64) -> bool {
+    if n.is_zero() { return true }
+    // n·2^e is in [2^(b−1+e), 2^(b+e)).
+    let b = n.bit_len().to_i64()
+    if b + e <= 0 { return true }
+    if b - 1 + e > 0 { return false }
+    // In [1, 2): at most 1 only if it is 1.
+    n == bigu(1).shl((b - 1).to_u64())
+}
+
+/// Compares a computed real with 0, as `compare_with` does, but on the ball's scaled integers,
+/// so that a value of any size is compared without building it.
+priv fn compare_real_with_zero(x: Number, mut ctx: Ctx, strict: bool) -> Comparison fails { NumError } {
+    let r = x.to_real(mut ctx)?
+    let ten_n = ten_pow(ctx.compare_digits.to_u64())
+    let session_ten: Option<std.bigint.BigInt> = if ctx.watch.compare_digits is .Some(n) { .Some(ten_pow(n.to_u64())) } else { .None }
+    let w: u64 = 64
+    loop {
+        if real_enclose(r, w, mut ctx)? is .Some(iv) {
+            if iv.1.is_neg() { return exact_cmp(.Less) }
+            if iv.0.is_pos() { return exact_cmp(.Greater) }
+            // The interval holds 0, so the scale is 1: are the bounds within 10^-N of each other?
+            let width = iv.1.sub(iv.0)
+            if session_ten is .Some(ten) {
+                if scaled_at_most_one(width.mul(ten), iv.2) { ctx.note_tolerance() }
+            }
+            if scaled_at_most_one(width.mul(ten_n), iv.2) {
+                ctx.note_tolerance()
+                if strict { fail undecidable(ctx.compare_digits) }
+                return Comparison { ordering: .Equal, marked: true }
+            }
+        }
+        w = w * 2
+    }
+}
+
+priv fn reversed(c: Comparison) -> Comparison {
+    let o: Ordering = match c.ordering {
+        .Less => .Greater
+        .Greater => .Less
+        .Equal => .Equal
+    }
+    Comparison { ordering: o, marked: c.marked }
+}
+
 priv fn compare_with(a: Number, b: Number, mut ctx: Ctx, strict: bool) -> Comparison fails { NumError } {
     // Exact shortcuts.
     if a.value is .Rat(x) {
@@ -75,6 +131,8 @@ priv fn compare_with(a: Number, b: Number, mut ctx: Ctx, strict: bool) -> Compar
             if y.is_zero() { return exact_cmp(c1.cmp(rational.Rational.zero())) }
         }
     }
+    if is_real_value(a) && is_exact_zero(b) { return compare_real_with_zero(a, mut ctx, strict)? }
+    if is_exact_zero(a) && is_real_value(b) { return reversed(compare_real_with_zero(b, mut ctx, strict)?) }
     let bounded = is_real_value(a) || is_real_value(b)
     let sa = source_of(a, mut ctx)?
     let sb = source_of(b, mut ctx)?
@@ -162,7 +220,7 @@ pub fn log10_estimate(x: Number, mut ctx: Ctx) -> i64 fails { NumError } {
     let r = x.to_real(mut ctx)?
     let w: u64 = 64
     loop {
-        if real_enclose(r, w, mut ctx.consts)? is .Some(iv) {
+        if real_enclose(r, w, mut ctx)? is .Some(iv) {
             let lo = iv.0
             let hi = iv.1
             if lo.is_neg() == hi.is_neg() && !lo.is_zero() && !hi.is_zero() {

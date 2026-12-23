@@ -623,7 +623,7 @@ priv fn step(instr: Instr, env: Env, mut uc: UnitCtx, mut rng: ChaCha, mut m: Ma
                 .Pi => num_pi()
                 .Tau => num_tau()
                 .E => num_e()
-                .Phi => num_phi()?
+                .Phi => num_phi(mut uc.ctx)?
                 .I => num_i()
             }
             m.stack.push(quantity_plain(n))
@@ -883,7 +883,7 @@ priv fn builtin(f: Func, args: Vec<Quantity>, at: Span, mut uc: UnitCtx, mut rng
         // Complex numbers (spec §4.2.6): the parts keep the units; the angle does not.
         .Re => args[0].with_value(args[0].value.re())
         .Im => args[0].with_value(args[0].value.im())
-        .Conj => args[0].with_value(args[0].value.conj()?)
+        .Conj => args[0].with_value(args[0].value.conj(mut uc.ctx)?)
         .Arg => quantity_plain(args[0].value.arg(mut uc.ctx)?)
         // Compiled to jumps.
         .If | .And | .Or => quantity_plain(num_zero())

@@ -1,0 +1,293 @@
+// Script mode, the RC file and `:load` (spec §5.4, §5.5, §5.11): statements read from a text.
+namespace bloodcalc
+
+/// One statement and the line it starts on, counting from 1.
+pub struct Statement {
+    pub text: str
+    pub line: u64
+}
+
+/// Splits a text into statements: one per line, except that the lines of an open block are
+/// joined (spec §5.4). A block still open at the end is returned as it is; running it gives the
+/// *unclosed block* error.
+pub fn split_statements(source: str) -> Vec<Statement> {
+    let out: Vec<Statement> = []
+    let text = ""
+    let start: u64 = 0
+    let lines = std.text.lines(source)
+    for i in 0..lines.len() {
+        let line = trim_end_byte(lines[i], 0x0D)
+        if text.is_empty() {
+            start = i + 1
+            text = line.clone()
+        } else {
+            text.push("\n")
+            text.push(line)
+        }
+        if !is_incomplete(text) {
+            out.push(Statement { text: text.clone(), line: start })
+            text = ""
+        }
+    }
+    if !text.is_empty() { out.push(Statement { text, line: start }) }
+    out
+}
+
+/// The line of a diagnostic: the line of the statement that holds the start of its span, or for
+/// an error inside a function, of the call in the statement (spec §5.4).
+pub fn line_of(d: Diagnostic, st: Statement) -> u64 {
+    let at = if d.trace.is_empty() { d.span } else { d.trace[d.trace.len() - 1].span }
+    let cs = chars_of(st.text)
+    let newlines: u64 = 0
+    for i in 0..umin(at.start, cs.len()) {
+        if cs[i] == 0x0A { newlines += 1 }
+    }
+    st.line + newlines
+}
+
+@derive(Copy, Eq)
+pub enum RunMode {
+    /// Script mode: print results, with the full echo if `echo`.
+    RScript(bool)
+    /// The RC file: silent, except for errors.
+    RRc
+}
+
+/// Where a text came from: the name in diagnostics (the path as given, `stdin` or `rc`), and
+/// the file, if the text is one. Relative `:load` paths start from its folder.
+pub struct Origin {
+    pub name: str
+    pub path: Option<str>
+}
+
+/// What running a text gave. A `:load` counts as one statement, and fails if any statement of
+/// its file fails.
+@derive(Copy, Eq)
+pub struct Ran {
+    pub statements: u64
+    pub failed: u64
+    /// Ctrl-C stopped the text.
+    pub interrupted: bool
+}
+
+pub fn Ran.none() -> Ran { Ran { statements: 0, failed: 0, interrupted: false } }
+
+pub fn Ran.ok(r: Ran) -> bool { r.failed == 0 }
+
+/// What a command of the program did: `:quit` stops reading; the others ran (`:load` ran a
+/// file).
+pub enum Done {
+    DQuit
+    DRan(Ran)
+}
+
+/// How deeply `:load` can nest (spec §5.11).
+pub const MAX_LOAD_DEPTH: u64 = 16
+
+/// Runs texts in a session: script files, the RC file, and the files of `:load`.
+pub struct Runner {
+    pub mode: RunMode
+    pub painter: Painter
+    /// The files that are running, outermost first, as canonical paths.
+    loading: Vec<str>
+}
+
+pub fn runner_new(mode: RunMode, painter: Painter) -> Runner { Runner { mode, painter: painter.clone(), loading: [] } }
+
+pub fn out_line(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$text\n")
+}
+
+pub fn err_line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// The folder of a file path, if it has one.
+pub fn folder_of(path: str) -> Option<str> {
+    let cs = chars_of(path)
+    let i = cs.len()
+    while i > 0 {
+        i -= 1
+        if cs[i] == 0x2F { return .Some(if i == 0 { "/" } else { text_of(cs, 0, i) }) }
+    }
+    .None
+}
+
+/// A path with symbolic links and `.` and `..` resolved, if it exists.
+pub fn canonical(path: str) -> str needs { std.sys.Fs } {
+    (try std.path.resolve(path)).ok() ?? path.clone()
+}
+
+/// Runs every statement of `source` in order. Errors are reported with `NAME:LINE: ` in front,
+/// and running continues. `:quit` stops reading this text.
+pub fn Runner.run(mut r: Runner, mut s: Session, source: str, origin: Origin) -> Ran needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let pushed = false
+    if origin.path is .Some(p) {
+        r.loading.push(canonical(p))
+        pushed = true
+    }
+    let dir: Option<str> = if origin.path is .Some(p) { folder_of(p) } else { .None }
+    let ran = Ran.none()
+    for st in split_statements(source) {
+        let result = try s.execute(st.text)
+        let empty = match result {
+            .Ok(o) => o is .OEmpty
+            .Err(_) => false
+        }
+        if !empty { ran.statements += 1 }
+        let failure: Option<Diagnostic> = .None
+        match result {
+            .Ok(o) => {
+                let pc = try program_command(o)
+                match pc {
+                    .Ok(.None) => r.print(o, st, origin.name)
+                    .Ok(.Some(p)) => {
+                        let done = try r.program(mut s, p, st.text, dir)
+                        match done {
+                            .Ok(.DQuit) => break
+                            .Ok(.DRan(inner)) => {
+                                if !inner.ok() { ran.failed += 1 }
+                                if inner.interrupted {
+                                    ran.interrupted = true
+                                    break
+                                }
+                            }
+                            .Err(d) => failure = .Some(d.clone())
+                        }
+                    }
+                    .Err(d) => failure = .Some(d.clone())
+                }
+            }
+            .Err(d) => failure = .Some(d.clone())
+        }
+        if failure is .Some(d) {
+            ran.failed += 1
+            r.report(d, st, origin.name)
+            if d.kind == .Interrupted {
+                ran.interrupted = true
+                break
+            }
+        }
+    }
+    if pushed { let _ = try r.loading.pop() }
+    ran
+}
+
+/// Carries out a command of the program (spec §3.9). `statement` is the command as written,
+/// and `dir` the folder of the file that holds it, if any.
+pub fn Runner.program(mut r: Runner, mut s: Session, p: Program, statement: str, dir: Option<str>) -> Done needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Diagnostic } {
+    match p {
+        .PQuit => .DQuit
+        .PHelp => {
+            r.show(statement, help_text())
+            .DRan(Ran.none())
+        }
+        .PExamples { topic, at } => {
+            let h = try examples_help(topic)
+            match h {
+                .Ok(help) => r.show(statement, help)
+                .Err(e) => fail diag(.InvalidArgument, e.message, at)
+            }
+            .DRan(Ran.none())
+        }
+        .PLoad { path, at } => .DRan(r.load(mut s, path, at, dir)?)
+        .PVersion => {
+            r.message(statement, version_text())
+            .DRan(Ran.none())
+        }
+        .PAbout => {
+            r.message(statement, about_text())
+            .DRan(Ran.none())
+        }
+        // In script and one-shot mode the screen is cleared only when stdout is a terminal, so
+        // that output to a file or a pipe stays clean; the RC file prints nothing.
+        .PClear => {
+            if r.mode != .RRc && std.sys.Stdio.is_tty(1) {
+                let _ = try std.sys.Stdio.write_out(CLEAR_SCREEN)
+            }
+            .DRan(Ran.none())
+        }
+        // The REPL carries out `:copy` itself (spec §5.3).
+        .PCopy { at } => fail diag(.InvalidArgument, "`:copy` works only in the interactive mode", at)
+    }
+}
+
+/// Moves the cursor home and clears the screen, keeping the scrollback.
+pub const CLEAR_SCREEN: str = "\u{1b}[H\u{1b}[J"
+
+/// Prints `text` as the output of the command `statement` (spec §5.6). The RC file prints
+/// nothing.
+priv fn Runner.message(r: Runner, statement: str, text: str) needs { std.sys.Stdio } {
+    if r.mode is .RScript(echo) {
+        out_line(if echo { r.painter.command(statement, text) } else { text.clone() })
+    }
+}
+
+/// Prints help text for `statement`, as command output (spec §5.6).
+priv fn Runner.show(r: Runner, statement: str, help: Help) needs { std.sys.Stdio } {
+    if r.mode is .RScript(echo) {
+        let text = r.painter.help(help)
+        out_line(if echo { r.painter.command(statement, text) } else { text })
+    }
+}
+
+/// The file that a `:load` path names: `~/` is the home folder, and a relative path starts from
+/// `dir`, or else the current folder.
+pub fn resolve_path(path: str, dir: Option<str>) -> str needs { std.sys.Env } {
+    if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() { return "$home/${path[2..].clone()}" }
+        }
+    }
+    if !path.starts_with("/") {
+        if dir is .Some(d) { return "$d/$path" }
+    }
+    path.clone()
+}
+
+/// `:load PATH` (spec §5.11): runs the file's statements. A file that cannot be read, a loop, or
+/// nesting too deep is an error about the command, at `at`.
+pub fn Runner.load(mut r: Runner, mut s: Session, path: str, at: Span, dir: Option<str>) -> Ran needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Diagnostic } {
+    let full = resolve_path(path, dir)
+    let text = try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { kind, .. } => fail diag(.LoadFailed, "cannot read $full: ${kind.message()}", at)
+        std.Malformed { .. } => fail diag(.LoadFailed, "cannot read $full: stream did not contain valid UTF-8", at)
+    }
+    let c = canonical(full)
+    for l in r.loading {
+        if l == c {
+            fail diag(.LoadFailed, "$full is already being loaded", at).hint("a file cannot load itself, directly or through other files")
+        }
+    }
+    if r.loading.len() >= MAX_LOAD_DEPTH {
+        fail diag(.LoadFailed, "files are loaded too deeply (limit $MAX_LOAD_DEPTH)", at)
+    }
+    let ran = r.run(mut s, text, Origin { name: full.clone(), path: .Some(full.clone()) })
+    if r.mode == .RScript(true) {
+        let count = if ran.statements == 1 { "1 statement" } else { "${ran.statements} statements" }
+        let failed = if ran.failed == 0 { "" } else { ", ${ran.failed} failed" }
+        let stopped = if ran.interrupted { ", interrupted" } else { "" }
+        err_line("loaded $full: $count$failed$stopped")
+    }
+    ran
+}
+
+priv fn Runner.print(r: Runner, o: Outcome, st: Statement, name: str) needs { std.sys.Stdio } {
+    let .RScript(echo) = r.mode else { return }
+    let text: Option<str> = match o {
+        // With --echo, comment lines and blank lines are copied, for context.
+        .OEmpty => if echo { .Some(st.text.clone()) } else { .None }
+        .OValue { plain, .. } => if echo { .Some(r.painter.outcome(o)) } else { .Some(r.painter.value(plain)) }
+        .ODefined { .. } => if echo { .Some(r.painter.outcome(o)) } else { .None }
+        // With --echo, a command is shown before its output, so that the output cannot be
+        // mistaken for a line of the script.
+        .OMessage(text) => if echo { .Some(r.painter.command(st.text, text)) } else { .Some(text.clone()) }
+        _ => .Some(r.painter.outcome(o))
+    }
+    if text is .Some(t) { out_line(t) }
+    if o is .OValue { note, .. } {
+        if note is .Some(n) { err_line("$name:${st.line}: note: $n") }
+    }
+}
+
+priv fn Runner.report(r: Runner, d: Diagnostic, st: Statement, name: str) needs { std.sys.Stdio } {
+    err_line(r.painter.diagnostic(d, st.text, "$name:${line_of(d, st)}: "))
+}

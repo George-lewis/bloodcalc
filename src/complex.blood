@@ -35,9 +35,9 @@ pub fn Number.re(x: Number) -> Number { x.re_im().0 }
 
 pub fn Number.im(x: Number) -> Number { x.re_im().1 }
 
-pub fn Number.conj(x: Number) -> Number fails { NumError } {
+pub fn Number.conj(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
     let (a, b) = x.re_im()
-    make_complex(a, b.negate()?)
+    make_complex(a, b.negate(mut ctx)?)
 }
 
 /// The angle in (−π, π]. 0 has none.
@@ -88,7 +88,7 @@ pub fn c_div(x: Number, y: Number, mut ctx: Ctx) -> Number fails { NumError } {
     // z / w = z·conj(w) / |w|²; |w|² ≠ 0, since the imaginary part of w is not 0.
     let (c, d) = y.re_im()
     let size = c.mul(c, mut ctx)?.add(d.mul(d, mut ctx)?, mut ctx)?
-    x.mul(y.conj()?, mut ctx)?.div(size, mut ctx)?
+    x.mul(y.conj(mut ctx)?, mut ctx)?.div(size, mut ctx)?
 }
 
 /// z^k for an integer k, by repeated squaring: exact where the parts allow.
@@ -129,7 +129,7 @@ pub fn c_pow(x: Number, w: Number, mut ctx: Ctx) -> Number fails { NumError } {
 pub fn c_sqrt(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
     if !x.is_complex() {
         if decide_sign(x, mut ctx)?.ordering == .Less {
-            return make_complex(num_zero(), x.negate()?.sqrt(mut ctx)?)
+            return make_complex(num_zero(), x.negate(mut ctx)?.sqrt(mut ctx)?)
         }
         return x.sqrt(mut ctx)?
     }
@@ -139,7 +139,7 @@ pub fn c_sqrt(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
     let re = size.add(a, mut ctx)?.mul(num_half(), mut ctx)?.sqrt(mut ctx)?
     let im = size.sub(a, mut ctx)?.mul(num_half(), mut ctx)?.sqrt(mut ctx)?
     let s = decide_sign(b, mut ctx)?
-    let im2 = if s.ordering == .Less { im.negate()? } else { im }
+    let im2 = if s.ordering == .Less { im.negate(mut ctx)? } else { im }
     make_complex(re, im2).marked_if(s.marked)
 }
 
@@ -147,7 +147,7 @@ pub fn c_sqrt(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
 pub fn c_ln(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
     if !x.is_complex() {
         if decide_sign(x, mut ctx)?.ordering == .Less {
-            return make_complex(x.negate()?.ln(mut ctx)?, num_pi())
+            return make_complex(x.negate(mut ctx)?.ln(mut ctx)?, num_pi())
         }
         return x.ln(mut ctx)?
     }
@@ -174,7 +174,7 @@ pub fn c_sin(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
 pub fn c_cos(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
     let (a, b) = x.re_im()
     let re = a.cos(mut ctx)?.mul(b.cosh(mut ctx)?, mut ctx)?
-    let im = a.sin(mut ctx)?.mul(b.sinh(mut ctx)?, mut ctx)?.negate()?
+    let im = a.sin(mut ctx)?.mul(b.sinh(mut ctx)?, mut ctx)?.negate(mut ctx)?
     make_complex(re, im)
 }
 
@@ -198,7 +198,7 @@ pub fn c_cosh(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
 pub fn c_asin(x: Number, mut ctx: Ctx) -> Number fails { NumError } {
     let rest = c_sqrt(num_one().sub(x.mul(x, mut ctx)?, mut ctx)?, mut ctx)?
     let inner = num_i().mul(x, mut ctx)?.add(rest, mut ctx)?
-    c_ln(inner, mut ctx)?.mul(num_i().negate()?, mut ctx)?
+    c_ln(inner, mut ctx)?.mul(num_i().negate(mut ctx)?, mut ctx)?
 }
 
 /// atan z = (i/2)·(ln(1 − iz) − ln(1 + iz)). Not defined at ±i.

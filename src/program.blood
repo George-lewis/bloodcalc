@@ -1,0 +1,263 @@
+// The commands of the program (spec §3.9): `:help`, `:examples`, `:quit`, `:load`, `:copy`,
+// `:clear`, `:version` and `:about`. The session carries out its own commands and passes these
+// on as `.OCommand`. Also the text of `:help` and `:examples`.
+namespace bloodcalc
+
+pub const PROGRAM: str = "bloodcalc"
+pub const VERSION: str = "0.1.0"
+pub const DESCRIPTION: str = "a calculator with exact numbers, units and user functions"
+pub const REPOSITORY: str = "https://github.com/George-lewis/bloodcalc"
+
+/// The names of the program's commands, for the hint of an unknown command.
+pub const PROGRAM_COMMANDS: [str; 9] = ["help", "examples", "quit", "q", "load", "copy", "clear", "version", "about"]
+
+pub enum Program {
+    PHelp
+    /// `:examples`, or `:examples TOPIC`, with the span of the topic.
+    PExamples { topic: Option<str>, at: Span }
+    PQuit
+    /// `:load PATH`, with the span of the path.
+    PLoad { path: str, at: Span }
+    /// `:copy`, with the span of its name: the output of the last statement to the clipboard.
+    PCopy { at: Span }
+    /// `:clear`: clears the screen.
+    PClear
+    PVersion
+    PAbout
+}
+
+/// The program's command in `o`, or `.None` if it is not a command. An unknown name or a wrong
+/// argument is an error.
+pub fn program_command(o: Outcome) -> Option<Program> fails { Diagnostic } {
+    let .OCommand { name, name_span, argument, argument_span } = o else { return .None }
+    let none = argument.is_empty()
+    let extra = diag(.InvalidArgument, "unexpected argument `$argument`", argument_span)
+    let p: Program = match name.lower() {
+        "help" => if none { .PHelp } else { fail extra }
+        "quit" | "q" => if none { .PQuit } else { fail extra }
+        "copy" => if none { .PCopy { at: name_span } } else { fail extra }
+        "clear" => if none { .PClear } else { fail extra }
+        "version" => if none { .PVersion } else { fail extra }
+        "about" => if none { .PAbout } else { fail extra }
+        "examples" => .PExamples { topic: if none { .None } else { .Some(argument.clone()) }, at: argument_span }
+        "load" => {
+            if none { fail diag(.InvalidArgument, "`:load` needs a file", argument_span) }
+            .PLoad { path: argument.clone(), at: argument_span }
+        }
+        _ => {
+            let others: Vec<str> = []
+            for c in PROGRAM_COMMANDS { others.push(c.clone()) }
+            fail unknown_command(name, name_span, others)
+        }
+    }
+    .Some(p)
+}
+
+/// `:version`: `bloodcalc 0.1.0`.
+pub fn version_text() -> str { "$PROGRAM $VERSION" }
+
+/// `:about`: a short description, the version and the repository.
+pub fn about_text() -> str {
+    "$PROGRAM $VERSION: $DESCRIPTION.\nFractions, roots and π stay exact; rounded results are marked ≈.\nSource, issues and releases: $REPOSITORY"
+}
+
+// ---- help ----
+
+@derive(Copy, Eq)
+pub enum RowKind {
+    /// An example: the input, and the value it gives in a new session.
+    Example
+    /// Syntax: a pattern of input, and what it means.
+    Syntax
+    /// A command: the command line, and what it does.
+    CommandRow
+}
+
+/// One line of help: input in the first column, text in the second.
+pub struct HelpRow {
+    pub kind: RowKind
+    pub input: str
+    pub text: str
+}
+
+pub struct HelpSection {
+    pub title: str
+    pub rows: Vec<HelpRow>
+}
+
+pub struct Help {
+    pub intro: str
+    pub sections: Vec<HelpSection>
+    pub outro: str
+}
+
+priv const HELP_EXAMPLES: [str; 11] = [
+    "2 + 3 * 4", "1/3 + 1/6", "sqrt 8", "sin(pi/6)", "100 km/h to m/s", "20 degC to degF",
+    "255 to hex", "$$r = 2", "pi $$r^2", "#hyp $$a $$b = sqrt($$a^2 + $$b^2)", "#hyp(3, 4)",
+]
+
+priv const SYNTAX_ROWS: [(str, str); 9] = [
+    ("$$name = expr", "set a variable; $$ans is the last result"),
+    ("_  _2  _3", "the last result, the one before it, and so on"),
+    ("@5", "the result of statement 5, as numbered in the prompt"),
+    ("#name $$a $$b = expr", "define a function; call it as #name(1, 2)"),
+    ("expr where $$x = 1", "name a value for one expression"),
+    ("{ $$x = 1; $$x + 1 }", "a block; it can span several lines"),
+    ("expr to unit", "convert: 6 ft to cm, 255 to hex, 2 to bin"),
+    ("$$  #", "list variables, list functions"),
+    ("// text", "a comment"),
+]
+
+priv const COMMAND_ROWS: [(str, str); 14] = [
+    (":set", "show every setting"),
+    (":set precision 20", "change a setting (names below)"),
+    (":vars", "list variables, like $$"),
+    (":funcs", "list functions, like #"),
+    (":unset $$x #f", "remove variables and functions"),
+    (":reset", "remove all variables and functions"),
+    (":load FILE", "run the statements of a file"),
+    (":copy", "copy the output of the last statement"),
+    (":examples", "more examples, by topic; :examples units"),
+    (":clear", "clear the screen; also Ctrl-L"),
+    (":help", "show this text"),
+    (":version", "the version and build details"),
+    (":about", "what bloodcalc is, and where to find it"),
+    (":quit", "exit; also :q or Ctrl-D"),
+]
+
+priv struct Topic {
+    name: str
+    title: str
+    inputs: Vec<str>
+}
+
+/// The topics of `:examples`: a name, a title, and examples that run in order in one session.
+priv fn topics() -> Vec<Topic> {
+    [
+        Topic { name: "numbers", title: "Exact numbers", inputs: ["1/3 + 1/6", "(1/3 + 1/7) * 21", "0.1 + 0.2 == 0.3", "2^30"] },
+        Topic { name: "roots", title: "Roots, pi and e, kept exact", inputs: ["sqrt 8", "sqrt 2 * sqrt 3", "pi/4 + pi/4", "cos(pi/4)", "atan 1", "ln(e^3)"] },
+        Topic { name: "reals", title: "Other real numbers, to any precision", inputs: ["sin 1", "exp(pi sqrt 163)", "pi > 3.14159", "tau == 2 pi"] },
+        Topic { name: "units", title: "Units and conversions", inputs: ["100 km/h to m/s", "6 ft to cm", "9.81 m/s^2 * 3 s", "5 km + 300 m", "1 kWh to J", "20 degC to degF"] },
+        Topic { name: "bases", title: "Bases and bits", inputs: ["255 to hex", "0xff + 0b1010", "2^16 to bin", "36'zz to dec", "band(12, 10)"] },
+        Topic {
+            name: "functions"
+            title: "Variables, functions and blocks"
+            inputs: ["$$r = 2", "pi $$r^2", "#sq $$x = $$x^2", "#sq(12)", "#fact $$n = if($$n <= 1, 1, $$n #fact($$n - 1))", "#fact(10)", "$$h where $$h = sqrt(3^2 + 4^2)", "{ $$a = 2; $$b = 3; $$a^$$b }"]
+        },
+    ]
+}
+
+/// Rows for examples that run in order in a new session with the default settings, so the
+/// values do not depend on the user's session.
+priv fn run_examples(inputs: Vec<str>) -> Vec<HelpRow> {
+    let s = session_new(Config.defaults(), 0)
+    let rows: Vec<HelpRow> = []
+    for input in inputs {
+        let r = try s.execute(input)
+        let text = match r {
+            .Ok(o) => if o is .OValue { value, .. } { value.clone() } else { "" }
+            .Err(d) => "error: ${d.message}"
+        }
+        rows.push(HelpRow { kind: .Example, input: input.clone(), text })
+    }
+    rows
+}
+
+/// `:examples`, or `:examples TOPIC` for one topic. A topic can be shortened to a prefix that
+/// names only it. An unknown topic is an error message.
+/// An unknown `:examples` topic.
+pub struct TopicError {
+    pub message: str
+}
+
+pub fn examples_help(topic: Option<str>) -> Help fails { TopicError } {
+    let all = topics()
+    let names_list: Vec<str> = []
+    for t in all { names_list.push(t.name.clone()) }
+    let names = std.text.join(names_list, ", ")
+    let chosen: Vec<Topic> = []
+    match topic {
+        .None => chosen = all.clone()
+        .Some(t0) => {
+            let t = t0.lower()
+            for x in all {
+                if x.name == t { chosen.push(x.clone()) }
+            }
+            if chosen.is_empty() {
+                for x in all {
+                    if x.name.starts_with(t) { chosen.push(x.clone()) }
+                }
+            }
+            if chosen.len() != 1 { fail TopicError { message: "unknown topic `$t`; the topics are $names" } }
+        }
+    }
+    let sections: Vec<HelpSection> = []
+    for x in chosen { sections.push(HelpSection { title: x.title.clone(), rows: run_examples(x.inputs) }) }
+    if topic.is_some() { return Help { intro: "", sections, outro: "" } }
+    Help {
+        intro: "Each topic runs in a new session with the default settings."
+        sections
+        outro: "Topics: $names. :examples TOPIC shows one."
+    }
+}
+
+priv fn rows_of(kind: RowKind, list: [(str, str)]) -> Vec<HelpRow> {
+    let out: Vec<HelpRow> = []
+    for r in list { out.push(HelpRow { kind, input: r.0.clone(), text: r.1.clone() }) }
+    out
+}
+
+/// The help text. The examples run in a new session with the default settings.
+pub fn help_text() -> Help {
+    let inputs: Vec<str> = []
+    for e in HELP_EXAMPLES { inputs.push(e.clone()) }
+    let settings: Vec<str> = []
+    for n in SETTING_NAMES { settings.push(n.clone()) }
+    Help {
+        intro: "$PROGRAM is an exact calculator: type an expression and press Enter."
+        sections: [
+            HelpSection { title: "Examples", rows: run_examples(inputs) },
+            HelpSection { title: "Syntax", rows: rows_of(.Syntax, SYNTAX_ROWS) },
+            HelpSection { title: "Commands", rows: rows_of(.CommandRow, COMMAND_ROWS) },
+        ]
+        outro: "Settings: ${std.text.join(settings, ", ")}."
+    }
+}
+
+/// The width of the first column: the widest input plus two spaces.
+pub fn HelpSection.column_width(s: HelpSection) -> u64 {
+    let w: u64 = 0
+    for r in s.rows { w = umax(w, text_width(r.input)) }
+    w + 2
+}
+
+/// The spaces after the input, so that the second column starts at `width`.
+pub fn HelpRow.padding(r: HelpRow, width: u64) -> u64 {
+    let w = text_width(r.input)
+    if width > w { width - w } else { 0 }
+}
+
+/// The plain text: each section's rows in two columns. An example's value follows `=>`.
+pub fn Help.lines(h: Help) -> Vec<str> {
+    let out: Vec<str> = []
+    if !h.intro.is_empty() { out.push(h.intro.clone()) }
+    for section in h.sections {
+        if !out.is_empty() { out.push("") }
+        out.push("${section.title}:")
+        let width = section.column_width()
+        for row in section.rows {
+            let line = "  ${row.input}"
+            if !row.text.is_empty() {
+                line.push(std.text.repeat(" ", row.padding(width)))
+                if row.kind == .Example { line.push("=> ") }
+                line.push(row.text)
+            }
+            out.push(line)
+        }
+    }
+    if !h.outro.is_empty() {
+        out.push("")
+        out.push(h.outro.clone())
+    }
+    out
+}

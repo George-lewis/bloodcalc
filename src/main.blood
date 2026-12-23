@@ -1,5 +1,209 @@
+// The `bloodcalc` program (spec chapter 5).
 namespace bloodcalc
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("bloodcalc\n")?
+pub fn main() -> u8 needs { std.sys.Host } {
+    let argv = std.os.args()
+    let parsed = try parse_args(argv)
+    let args = match parsed {
+        .Ok(a) => a
+        .Err(e) => {
+            err_line(usage_text(e.message))
+            return 2
+        }
+    }
+    if args.print is .Some(text) {
+        out_line(text)
+        return 0
+    }
+    start(args)
+}
+
+/// Whether colour is on for one output stream (spec §5.7).
+pub fn colour_enabled(when: ColorWhen, stream_is_terminal: bool) -> bool needs { std.sys.Env } {
+    match when {
+        .Always => true
+        .Never => false
+        .Auto => {
+            if !stream_is_terminal { return false }
+            let v = std.sys.Env.var("NO_COLOR") ?? ""
+            v.is_empty()
+        }
+    }
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut b) ?? 0
+        if n == 0 { break }
+    }
+    b.to_str() ?? ""
+}
+
+/// Runs the program; returns the exit code (spec §5.8).
+priv fn start(args: Args) -> u8 needs { std.sys.Host } {
+    let painter = Painter.plain()
+    painter.out = colour_enabled(args.color, std.sys.Stdio.is_tty(1))
+    painter.err = colour_enabled(args.color, std.sys.Stdio.is_tty(2))
+    // Inputs are shown by default only in the REPL (spec §5.6).
+    let repl = args.expression.is_empty() && args.file.is_none() && std.sys.Stdio.is_tty(0)
+    let session = session_new(Config { show_inputs: repl, ..Config.defaults() }, entropy_seed())
+    // Settings given as options apply to the RC file too, and again after it, so that they win
+    // over it. The values were checked when the options were parsed.
+    for setting in args.settings { let _ = try session.execute(setting) }
+
+    // The RC file runs first in every mode; its errors do not change the exit code.
+    if !args.no_rc {
+        let rc = try read_rc(args.rc)
+        match rc {
+            .Ok(.Some(file)) => {
+                let r = runner_new(.RRc, painter)
+                let _ = r.run(mut session, file.text, Origin { name: "rc", path: .Some(file.path.clone()) })
+            }
+            .Ok(.None) => {}
+            .Err(e) => {
+                err_line("error: ${e.message}")
+                return 2
+            }
+        }
+    }
+    for setting in args.settings { let _ = try session.execute(setting) }
+
+    if !args.expression.is_empty() {
+        return one_shot(mut session, std.text.join(args.expression, " "), args.echoes(std.sys.Stdio.is_tty(1)), painter)
+    }
+    let script: Option<Origin> = .None
+    let text = ""
+    match args.file {
+        .Some(path) => {
+            if path == "-" {
+                text = read_stdin()
+                script = .Some(Origin { name: "stdin", path: .None })
+            } else {
+                let read = try { std.sys.Fs.read_text(path)? } catch {
+                    std.sys.IoError { kind, .. } => {
+                        err_line("error: cannot read $path: ${kind.message()}")
+                        return 2
+                    }
+                    std.Malformed { .. } => {
+                        err_line("error: cannot read $path: stream did not contain valid UTF-8")
+                        return 2
+                    }
+                }
+                text = read
+                script = .Some(Origin { name: path.clone(), path: .Some(path.clone()) })
+            }
+        }
+        .None => {
+            if !std.sys.Stdio.is_tty(0) {
+                text = read_stdin()
+                script = .Some(Origin { name: "stdin", path: .None })
+            }
+        }
+    }
+    if script is .Some(origin) {
+        let echo = args.echoes(std.sys.Stdio.is_tty(1))
+        let r = runner_new(.RScript(echo), painter)
+        let ran = r.run(mut session, text, origin)
+        return if ran.ok() { 0 } else { 1 }
+    }
+    interactive(mut session, painter)
+}
+
+/// One-shot mode (spec §5.6): with `echo`, the output of the REPL; otherwise the plain value
+/// only. Definitions and lists print as in the REPL.
+priv fn one_shot(mut session: Session, statement: str, echo: bool, painter: Painter) -> u8 needs { std.sys.Host } {
+    let result = try session.execute(statement)
+    let failure: Option<Diagnostic> = .None
+    match result {
+        .Ok(o) => {
+            let pc = try program_command(o)
+            match pc {
+                .Ok(.Some(p)) => {
+                    let r = runner_new(.RScript(echo), painter)
+                    let done = try r.program(mut session, p, statement, .None)
+                    match done {
+                        .Ok(.DQuit) => return 0
+                        .Ok(.DRan(ran)) => return if ran.ok() { 0 } else { 1 }
+                        .Err(d) => failure = .Some(d.clone())
+                    }
+                }
+                .Err(d) => failure = .Some(d.clone())
+                .Ok(.None) => {
+                    let text: Option<str> = match o {
+                        .OEmpty | .OCommand { .. } => .None
+                        .OValue { plain, .. } => if echo { .Some(painter.outcome(o)) } else { .Some(painter.value(plain)) }
+                        .OMessage(t) => if echo { .Some(painter.command(statement, t)) } else { .Some(painter.outcome(o)) }
+                        _ => .Some(painter.outcome(o))
+                    }
+                    if text is .Some(t) { out_line(t) }
+                    if format_note(o) is .Some(note) { err_line(note) }
+                    return 0
+                }
+            }
+        }
+        .Err(d) => failure = .Some(d.clone())
+    }
+    if failure is .Some(d) { err_line(painter.diagnostic(d, statement, "")) }
+    1
+}
+
+/// The REPL (spec §5.3), without a line editor: reads lines from stdin.
+priv fn interactive(mut session: Session, painter: Painter) -> u8 needs { std.sys.Host } {
+    let r = runner_new(.RScript(true), painter)
+    let pending = ""
+    let buffer = std.bytes.Bytes.new()
+    let input = ""
+    loop {
+        let prompt = if pending.is_empty() { "[${session.next_statement}] ❯ " } else { "... ❯ " }
+        let _ = try std.sys.Stdio.write_out(prompt)
+        // Read until a newline or the end of input.
+        let line_opt: Option<str> = .None
+        loop {
+            if (try std.text.split_once(input, "\n")) is .Ok(pair) {
+                line_opt = .Some(pair.before.clone())
+                input = pair.after.clone()
+                break
+            }
+            buffer.clear()
+            let n = std.sys.Stdio.read_in(mut buffer) ?? 0
+            if n == 0 { break }
+            input.push(buffer.to_str() ?? "")
+        }
+        let .Some(line) = line_opt else {
+            out_line("")
+            return 0
+        }
+        if pending.is_empty() { pending = line } else { pending.push("\n$line") }
+        if is_incomplete(pending) { continue }
+        let statement = pending.clone()
+        pending = ""
+        let result = try session.execute(statement)
+        match result {
+            .Ok(o) => {
+                let pc = try program_command(o)
+                match pc {
+                    .Ok(.None) => {
+                        let text = match o {
+                            .OEmpty | .OCommand { .. } => ""
+                            .OMessage(t) => painter.command(statement, t)
+                            _ => painter.outcome(o)
+                        }
+                        if !text.is_empty() { out_line(text) }
+                        if format_note(o) is .Some(note) { err_line(note) }
+                    }
+                    .Ok(.Some(p)) => {
+                        let done = try r.program(mut session, p, statement, .None)
+                        match done {
+                            .Ok(.DQuit) => return 0
+                            .Ok(.DRan(_)) => {}
+                            .Err(d) => err_line(painter.diagnostic(d, statement, ""))
+                        }
+                    }
+                    .Err(d) => err_line(painter.diagnostic(d, statement, ""))
+                }
+            }
+            .Err(d) => err_line(painter.diagnostic(d, statement, ""))
+        }
+    }
 }

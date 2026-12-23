@@ -52,6 +52,11 @@ pub struct Ctx {
     pub watch: Watch
     pub used: Used
     pub consts: Consts
+    /// The id of the last computed-real node made: every node has its own.
+    pub next_id: u64
+    /// The ball of each node from its most precise evaluation so far, by node id. A value
+    /// evaluated once is not evaluated again at a lower precision.
+    pub balls: Map<u64, CachedBall>
 }
 
 pub fn Ctx.defaults() -> Ctx {
@@ -63,6 +68,8 @@ pub fn Ctx.defaults() -> Ctx {
         watch: Watch.nothing()
         used: Used.nothing()
         consts: Consts.empty()
+        next_id: 0
+        balls: Map.new()
     }
 }
 
@@ -147,12 +154,12 @@ pub enum Constant {
     Ln(std.bigint.BigInt)
 }
 
-pub fn Constant.to_real(k: Constant) -> Real fails { NumError } {
+pub fn Constant.to_real(k: Constant, mut ctx: Ctx) -> Real fails { NumError } {
     match k {
-        .Pi => real_pi()
-        .Sqrt(n) => real_sqrt(real_rational(q_big(n)))?
-        .Exp(r) => real_exp(real_rational(r))?
-        .Ln(n) => real_ln(real_rational(q_big(n)))?
+        .Pi => real_pi(mut ctx)
+        .Sqrt(n) => real_sqrt(real_rational(q_big(n), mut ctx), mut ctx)?
+        .Exp(r) => real_exp(real_rational(r, mut ctx), mut ctx)?
+        .Ln(n) => real_ln(real_rational(q_big(n), mut ctx), mut ctx)?
     }
 }
 
@@ -206,10 +213,10 @@ pub fn num_tau() -> Number { num_form(q_int(2), .Pi) }
 pub fn num_e() -> Number { num_form(q_int(1), .Exp(q_int(1))) }
 
 /// φ = (1 + √5)/2: a computed real, because it is a sum (spec §3.1.2).
-pub fn num_phi() -> Number fails { NumError } {
-    let root5 = real_sqrt(real_integer(5))?
-    let sum = real_add(real_integer(1), root5)?
-    num_real(real_scale(sum, -1)?)
+pub fn num_phi(mut ctx: Ctx) -> Number fails { NumError } {
+    let root5 = real_sqrt(real_integer(5, mut ctx), mut ctx)?
+    let sum = real_add(real_integer(1, mut ctx), root5, mut ctx)?
+    num_real(real_scale(sum, -1, mut ctx)?)
 }
 
 /// The same value, marked if `mark` is set.
@@ -295,10 +302,10 @@ pub fn parse_radix_digits(digits: str, radix: u64) -> std.bigint.BigInt {
 /// handle them before they get here.
 pub fn Number.to_real(x: Number, mut ctx: Ctx) -> Real fails { NumError } {
     match x.value {
-        .Rat(r) => real_rational(r.clone())
+        .Rat(r) => real_rational(r.clone(), mut ctx)
         .Form { c, k } => {
-            let kr = k.to_real()?
-            if c.is_one() { kr } else { real_mul(real_rational(c.clone()), kr)? }
+            let kr = k.to_real(mut ctx)?
+            if c.is_one() { kr } else { real_mul(real_rational(c.clone(), mut ctx), kr, mut ctx)? }
         }
         .RealV(r) => r.clone()
         .Complex(_) => fail domain("this needs a real number, got ${brief(x, mut ctx)}")

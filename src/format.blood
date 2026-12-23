@@ -223,9 +223,9 @@ pub fn scaled(x: Number, s: i64, radix: u64, mut ctx: Ctx) -> Number fails { Num
         ctx.watch = saved_watch
         return r?
     }
-    let ln = real_ln(real_integer(radix.to_i64()))?
-    let factor = real_exp(real_mul(real_integer(s), ln)?)?
-    num_real(real_mul(x.to_real(mut ctx)?, factor)?)
+    let ln = real_ln(real_integer(radix.to_i64(), mut ctx), mut ctx)?
+    let factor = real_exp(real_mul(real_integer(s, mut ctx), ln, mut ctx)?, mut ctx)?
+    num_real(real_mul(x.to_real(mut ctx)?, factor, mut ctx)?)
 }
 
 /// The integer nearest y, ties to even, given a guess within about 1; and whether a tie could
